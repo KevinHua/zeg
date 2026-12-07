@@ -41,16 +41,16 @@ DIST_TARGETS := \
 	aarch64-linux-musl
 
 .PHONY: all build release install install-dist test clean dist packages installer installers deploy help \
-	lib-ignore lib-bump lib-pull github-sync
+	lib-ignore lib-bump lib-pull lib-ensure github-sync
 
 all: build
 
 ## build       — Debug build (native host)
-build:
+build: | lib-ensure
 	$(ZIG) build
 
 ## release     — ReleaseSmall build (native host)
-release:
+release: | lib-ensure
 	$(ZIG) build -Doptimize=ReleaseSmall
 
 ## install     — Release build, then install that binary on this machine
@@ -71,7 +71,7 @@ install-dist: packages
 		--version $(VERSION) $(INSTALL_ARGS)
 
 ## test        — Run all tests
-test:
+test: | lib-ensure
 	$(ZIG) build test
 
 ## help        — Show this help
@@ -125,6 +125,36 @@ lib-pull:
 	@test -d "zeg-web-gateway-lib/vendor/$$($(ZIG) version 2>/dev/null)/x86_64-linux-gnu" \
 		|| echo "note: no archives for this exact Zig version; build.zig falls back to the same minor (see AGENTS.md)"
 
+# lib-ensure — internal; pull the archive submodule only when it is missing
+# (no `##` help line on purpose: this is a dependency, not a user target)
+# `build`, `release`, `test`, `dist` and `packages` depend on this, so a clone
+# that skipped `--recurse-submodules` builds with a plain `make build` instead of
+# stopping at build.zig's "missing prebuilt web gateway archive".
+# Why not a plain `lib-pull` dependency: that would run a git round-trip (and,
+# with LIB_LATEST=1, a fetch) plus its multi-line report on *every* build, and
+# would hard-fail in a non-git source tree. Here a populated checkout is a silent
+# no-op; only an empty `zeg-web-gateway-lib/vendor` triggers `lib-pull`, which is
+# serialized with a mkdir lock so `make -j dist` pulls exactly once.
+lib-ensure:
+	@vendor=zeg-web-gateway-lib/vendor; \
+	if [ -n "$$(ls -A "$$vendor" 2>/dev/null)" ]; then exit 0; fi; \
+	if [ ! -e .git ]; then \
+		echo "warning: $$vendor is empty and this is not a git checkout; the build will fail" >&2; \
+		echo "         see README Build: the gateway archive comes from zeg-web-gateway-lib" >&2; \
+		exit 0; \
+	fi; \
+	lock=.zig-cache/lib-ensure.lock; \
+	mkdir -p .zig-cache; \
+	n=0; \
+	while ! mkdir "$$lock" 2>/dev/null; do \
+		sleep 1; n=$$((n + 1)); \
+		if [ "$$n" -ge 600 ]; then echo "error: timed out waiting for $$lock" >&2; exit 1; fi; \
+	done; \
+	trap 'rmdir "$$lock" 2>/dev/null' EXIT; \
+	if [ -n "$$(ls -A "$$vendor" 2>/dev/null)" ]; then exit 0; fi; \
+	echo "==> $$vendor is empty: fetching the prebuilt gateway archive (make lib-pull)"; \
+	$(MAKE) --no-print-directory lib-pull
+
 # ── Public mirror (one entry point) ─────────────────────────────────────────
 #
 # https://github.com/KevinHua/zeg never receives this repository's history:
@@ -150,7 +180,7 @@ github-sync:
 # deployment templates.
 define dist-rule
 
-$(DIST_DIR)/$(1)/.done:
+$(DIST_DIR)/$(1)/.done: | lib-ensure
 	mkdir -p $(DIST_DIR)/$(1)
 	cd $(CURDIR) && $(ZIG) build install \
 		-Doptimize=ReleaseSmall \
@@ -180,7 +210,7 @@ dist: $(addsuffix /.done,$(addprefix $(DIST_DIR)/,$(DIST_TARGETS)))
 ## packages    — Build distributable .tar.gz archives for all dist targets
 # Force a fresh cross-build: `.done` markers are otherwise never invalidated
 # when sources change, which would package stale binaries.
-packages:
+packages: | lib-ensure
 	rm -f $(addsuffix /.done,$(addprefix $(DIST_DIR)/,$(DIST_TARGETS)))
 	$(MAKE) dist
 	sh packaging/make-release.sh

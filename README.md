@@ -98,11 +98,15 @@ zig build install --prefix ~/.local   # install into ~/.local/bin
 Already cloned without `--recurse-submodules`? `make lib-pull` is the fix: it
 runs the submodule checkout and then reports the available Zig versions, so a
 mismatch shows up before the compiler does. It checks out the commit `zeg`
-records (`LIB_LATEST=1` follows the lib's own branch instead). The archive's Zig
-version, target, libc and CPU baseline must match this build; if the exact patch
-version is missing, `build.zig` falls back to an older patch of the same minor
-and prints a warning. Building from a full checkout of the private workspace,
-`make submodules` (repository root) does the same plus `zeg-web-gateway`.
+records (`LIB_LATEST=1` follows the lib's own branch instead). A populated
+checkout is left alone: `make build`, `make release`, `make test`, `make dist`
+and `make packages` only pull when `zeg-web-gateway-lib/vendor` is empty, so a
+plain clone builds with `make build` and an offline checkout never touches the
+network. The archive's Zig version, target, libc and CPU baseline must match
+this build; if the exact patch version is missing, `build.zig` falls back to an
+older patch of the same minor and prints a warning. Building from a full
+checkout of the private workspace, `make submodules` (repository root) does the
+same plus `zeg-web-gateway`.
 
 The Makefile wraps the common flows:
 

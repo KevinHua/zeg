@@ -1,0 +1,27 @@
+.{
+    .name = .zeg,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0x6d7b5f8d7d02f443,
+    .dependencies = .{
+        .zchan = .{
+            .url = "git+https://codeberg.org/huahl/zchan.git#b39ad8360f9e7f30e47d93cad08ac53b955acb35",
+            .hash = "zchan-0.0.0-CQdEzxRGAABcI_tKuU5GoIQWF1_0EpuZWrO2kfBA-7bq",
+        },
+        .wasmz = .{
+            .url = "git+https://github.com/KevinHua/wasmz.git#19368fdaba80dd4a572a0a2f1a723af65420f9e0",
+            .hash = "wasmz-0.0.0-5DVXdseSKgBEhbPKYd9r69b0i1xHNSg6U9p-fZu-KAWb",
+        },
+        .kdl = .{
+            .url = "git+https://codeberg.org/huahl/zig-kdl.git#cf7e0df7f2f2e8439ae334aa2df340ea11af2d1c",
+            .hash = "kdl-0.0.0-8rilEE8LAgDHNgMQPvGDscDtf8Yxrb3dfuDTJJx5_lwy",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "assets",
+        "tests",
+    },
+}

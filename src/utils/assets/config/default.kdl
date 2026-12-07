@@ -1,0 +1,414 @@
+// Keybindings default to zeg's built-in set; entries below only add/override
+// individual keys. The old `clear-defaults=true` option is not supported;
+// use `bind "<key>" { Unbind; }` to drop a single built-in binding.
+keybinds {
+    // Ctrl+C is not a global binding: in NORMAL it is forwarded to the pane
+    // as ^C (SIGINT). The Ctrl+C entries in SCROLL/SEARCH/COPY/rename modes
+    // below only apply while those menus are open.
+    normal {
+        // Esc hides the focused floating pane (Help is closed); in a tiled
+        // pane it is passed through to the application unchanged.
+        bind "Esc" { Escape; }
+        // Ctrl+C is intentionally absent here: it reaches the pane as ^C.
+        bind "Ctrl y" { SwitchToMode "Theme"; }
+        // Toggle mouse reporting on the host terminal (the first-line MOUSE
+        // tile dims while disabled). Built-in default; shown here for clarity.
+        // bind "Ctrl u" { ToggleMouseMode; }
+        // Detach is the Ctrl+q double-tap gesture (client exits, session
+        // keeps running in the background; re-attach with `zeg a <name>`).
+        // Ctrl+x is left unbound so editors such as nano receive it.
+        // Paste zeg's in-memory clipboard: the last text copied by zeg (mouse
+        // selection / COPY mode yank) or handed over by a pane app via OSC 52.
+        // This is PASTE, not copy: copying happens on mouse release
+        // (`copy_on_select true`, the default) or through a bound `Copy` key.
+        // Listed here so it is easy to move to another key. Replace the action
+        // with `Unbind;` if a pane app needs the raw Ctrl+V (quoted-insert);
+        // see the `Copy`/`Paste` pair at the end of this block for an `Alt+v`
+        // variant.
+        bind "Ctrl v" { Paste; }
+        // Cycle the status-bar preview: NORMAL -> CTRL (left menu expanded)
+        // -> ALT (right hints expanded) -> NORMAL; each step lasts 3 seconds
+        // and the next key press or menu click ends it. Only the `]` key is
+        // used so common typing keys (`=`, `+`) stay free; `Alt ]` is left
+        // untouched (it stays next-swap-layout). Built-in default; shown here
+        // for clarity/rebinding.
+        // bind "Ctrl ]" { CycleStatusMenu; }
+        // File-tree explorer: show/focus it, or close it when it has focus.
+        bind "Ctrl e" { ToggleExplorer; }
+        // Ctrl+s opens the SCROLL menu directly (built-in default; listed here
+        // so it is easy to see/rebind). From SCROLL, `s` opens the search
+        // prompt, so searching is one keystroke further but scrolling is
+        // immediate.
+        bind "Ctrl s" { SwitchToMode "Scroll"; }
+        // If `copy_on_select false` is set, uncomment this pair: Copy copies
+        // the current mouse selection, Paste pastes zeg's clipboard into the
+        // pane. Copy and Paste are configured as a pair: binding `Copy`
+        // alone also binds `Alt v` to Paste automatically (an explicit
+        // `Alt v` entry here always wins). `Alt p` keeps FocusNextPane.
+        // NOTE: on macOS Terminal.app/Ghostty, Option is not Meta by default;
+        // without Option-as-Meta keep copy_on_select at its default true.
+        // bind "Alt c" { Copy; }
+        // bind "Alt v" { Paste; }
+    }
+    locked {
+        // Ctrl+q unlocks (Ctrl+g is freed for terminal apps). A second Ctrl+q
+        // within 400ms detaches instead of unlocking again.
+        bind "Ctrl q" { SwitchToMode "Normal"; }
+        // Every other key is forwarded to the pane. Quit lives only in the
+        // SESSION menu (`q`) and in closing the last pane/tab.
+    }
+    resize {
+        bind "Ctrl r" { SwitchToMode "Normal"; }
+        bind "h" "Left" { Resize "Increase Left"; }
+        bind "j" "Down" { Resize "Increase Down"; }
+        bind "k" "Up" { Resize "Increase Up"; }
+        bind "l" "Right" { Resize "Increase Right"; }
+        bind "H" { Resize "Decrease Left"; }
+        bind "J" { Resize "Decrease Down"; }
+        bind "K" { Resize "Decrease Up"; }
+        bind "L" { Resize "Decrease Right"; }
+        bind "=" "+" { Resize "Increase"; }
+        bind "-" { Resize "Decrease"; }
+    }
+    pane {
+        bind "Ctrl p" { SwitchToMode "Normal"; }
+        bind "h" "Left" { MoveFocus "Left"; }
+        bind "l" "Right" { MoveFocus "Right"; }
+        bind "j" "Down" { MoveFocus "Down"; }
+        bind "k" "Up" { MoveFocus "Up"; }
+        bind "[" { FocusPreviousInStack; }
+        bind "]" { FocusNextInStack; }
+        bind "p" { SwitchFocus; }
+        bind "n" { NewPane "Right"; SwitchToMode "Normal"; }
+        bind "r" { NewPane "Right"; SwitchToMode "Normal"; }
+        bind "d" { NewPane "Down"; SwitchToMode "Normal"; }
+        bind "s" { NewPane "stacked"; SwitchToMode "Normal"; }
+        bind "x" { CloseFocus; }
+        bind "t" { SwitchToMode "RenamePane"; PaneNameInput 0;}
+        bind "f" { ToggleFocusFullscreen; }
+        bind "b" { TogglePaneFrames; SwitchToMode "Normal"; }
+        bind "i" { TogglePanePinned; }
+    }
+    move {
+        bind "Ctrl h" { SwitchToMode "Normal"; }
+        bind "n" "Tab" { MovePane; }
+        bind "p" { MovePaneBackwards; }
+        bind "h" "Left" { MovePane "Left"; }
+        bind "j" "Down" { MovePane "Down"; }
+        bind "k" "Up" { MovePane "Up"; }
+        bind "l" "Right" { MovePane "Right"; }
+    }
+    tab {
+        bind "Ctrl t" { SwitchToMode "Normal"; }
+        bind "t" { SwitchToMode "RenameTab"; TabNameInput 0; }
+        bind "h" "Left" "Up" "k" { GoToPreviousTab; }
+        bind "l" "Right" "Down" "j" { GoToNextTab; }
+        bind "n" { NewTab; SwitchToMode "Normal"; }
+        bind "x" { CloseTab; SwitchToMode "Normal"; }
+        bind "s" { ToggleActiveSyncTab; SwitchToMode "Normal"; }
+        bind "b" { BreakPane; SwitchToMode "Normal"; }
+        bind "]" { BreakPaneRight; SwitchToMode "Normal"; }
+        bind "[" { BreakPaneLeft; SwitchToMode "Normal"; }
+        bind "1" { GoToTab 1; SwitchToMode "Normal"; }
+        bind "2" { GoToTab 2; SwitchToMode "Normal"; }
+        bind "3" { GoToTab 3; SwitchToMode "Normal"; }
+        bind "4" { GoToTab 4; SwitchToMode "Normal"; }
+        bind "5" { GoToTab 5; SwitchToMode "Normal"; }
+        bind "6" { GoToTab 6; SwitchToMode "Normal"; }
+        bind "7" { GoToTab 7; SwitchToMode "Normal"; }
+        bind "8" { GoToTab 8; SwitchToMode "Normal"; }
+        bind "9" { GoToTab 9; SwitchToMode "Normal"; }
+        bind "Tab" { ToggleTab; }
+    }
+    scroll {
+        bind "Ctrl s" { SwitchToMode "Normal"; }
+        bind "s" { SwitchToMode "EnterSearch"; SearchInput 0; }
+        bind "Ctrl c" { ScrollToBottom; SwitchToMode "Normal"; }
+        // Enter is the unified "back" key shown in the SEARCH/SCROLL menu; it
+        // closes the menu from every secondary mode. Ctrl+s still works as an
+        // alias, and `Ctrl c` (scroll to bottom) stays available but is no
+        // longer advertised in the menu.
+        bind "Enter" { SwitchToMode "Normal"; }
+        bind "j" "Down" { ScrollDown; }
+        bind "k" "Up" { ScrollUp; }
+        bind "PageDown" "Right" "l" { PageScrollDown; }
+        bind "Ctrl b" "PageUp" "Left" "h" { PageScrollUp; }
+        bind "d" { HalfPageScrollDown; }
+        bind "u" { HalfPageScrollUp; }
+        // `v` enters COPY (yank) mode. The reversed cursor starts at the
+        // top-left of the visible window, so the selection origin is visible
+        // immediately; `y` copies and leaves, Esc/Enter/Ctrl-c cancel.
+        bind "v" { SwitchToMode "Copy"; }
+        // If `copy_on_select false` is set, uncomment this pair: Copy copies
+        // the current mouse selection. Copy and Paste are configured as a
+        // pair: binding `Copy` alone also binds `Alt v`, but in SCROLL it is
+        // `SwitchToMode "Normal"; Paste`: pasting never happens while the
+        // scroll menu is up, the menu closes first and then the clipboard is
+        // pasted (an explicit `Alt v` entry on this mode always wins).
+        // NOTE: Alt keys need Option-as-Meta on macOS Terminal.app/Ghostty;
+        // otherwise keep copy_on_select at its default true.
+        // bind "Alt c" { Copy; }
+        // bind "Alt v" { SwitchToMode "Normal"; Paste; }
+    }
+    search {
+        // Ctrl+s hands the current view to the SCROLL menu without moving it
+        // (the last match stays on screen), so it can be yanked from there:
+        // Ctrl+s then `v` to start a selection, `y` to copy.
+        bind "Ctrl s" { SwitchToMode "Scroll"; }
+        bind "Ctrl c" { ScrollToBottom; SwitchToMode "Normal"; }
+        // Unified "back" key, same as SCROLL (`Ctrl+s` now opens SCROLL).
+        bind "Enter" { SwitchToMode "Normal"; }
+        bind "j" "Down" { ScrollDown; }
+        bind "k" "Up" { ScrollUp; }
+        bind "PageDown" "Right" "l" { PageScrollDown; }
+        bind "Ctrl b" "PageUp" "Left" "h" { PageScrollUp; }
+        bind "d" { HalfPageScrollDown; }
+        bind "u" { HalfPageScrollUp; }
+        bind "n" { Search "down"; }
+        bind "p" { Search "up"; }
+        bind "s" { SwitchToMode "EnterSearch"; }
+        bind "c" { SearchToggleOption "CaseSensitivity"; }
+        bind "w" { SearchToggleOption "WholeWord"; }
+        bind "r" { SearchToggleOption "Regex"; }
+        // Same pair as SCROLL above: bind Copy here too if you want to copy
+        // while browsing search hits. `Alt v` comes along automatically as
+        // `SwitchToMode "Normal"; Paste` (leave the menu, then paste).
+        // bind "Alt c" { Copy; }
+        // bind "Alt v" { SwitchToMode "Normal"; Paste; }
+    }
+    entersearch {
+        bind "Ctrl c" "Esc" { SwitchToMode "Scroll"; }
+        bind "Enter" { SwitchToMode "Search"; }
+        bind "Backspace" { RenameBackspace; }
+    }
+    renametab {
+        bind "Ctrl c" { SwitchToMode "Normal"; }
+        bind "Esc" { UndoRenameTab; SwitchToMode "Tab"; }
+        bind "Enter" { Confirm; }
+        bind "Backspace" { RenameBackspace; }
+    }
+    renamepane {
+        bind "Ctrl c" { SwitchToMode "Normal"; }
+        bind "Esc" { UndoRenamePane; SwitchToMode "Pane"; }
+        bind "Enter" { Confirm; }
+        bind "Backspace" { RenameBackspace; }
+    }
+    session {
+        bind "Ctrl o" { SwitchToMode "Normal"; }
+        bind "Ctrl s" { SwitchToMode "Scroll"; }
+        bind "d" { Detach; }
+        // Transient help overlay: `zeg --help` in a floating pane; it closes
+        // on Esc, Ctrl+C or when it loses focus.
+        bind "h" { Help; }
+        bind "q" { Quit; }
+    }
+    tmux {
+        bind "[" { SwitchToMode "Scroll"; }
+        bind "Ctrl b" { Write 2; SwitchToMode "Normal"; }
+        bind "\"" { NewPane "Down"; SwitchToMode "Normal"; }
+        bind "%" { NewPane "Right"; SwitchToMode "Normal"; }
+        bind "z" { ToggleFocusFullscreen; SwitchToMode "Normal"; }
+        bind "c" { NewTab; SwitchToMode "Normal"; }
+        bind "," { SwitchToMode "RenameTab"; }
+        bind "p" { GoToPreviousTab; SwitchToMode "Normal"; }
+        bind "n" { GoToNextTab; SwitchToMode "Normal"; }
+        bind "Left" { MoveFocus "Left"; SwitchToMode "Normal"; }
+        bind "Right" { MoveFocus "Right"; SwitchToMode "Normal"; }
+        bind "Down" { MoveFocus "Down"; SwitchToMode "Normal"; }
+        bind "Up" { MoveFocus "Up"; SwitchToMode "Normal"; }
+        bind "h" { MoveFocus "Left"; SwitchToMode "Normal"; }
+        bind "l" { MoveFocus "Right"; SwitchToMode "Normal"; }
+        bind "j" { MoveFocus "Down"; SwitchToMode "Normal"; }
+        bind "k" { MoveFocus "Up"; SwitchToMode "Normal"; }
+        bind "o" { FocusNextPane; }
+        bind "d" { Detach; }
+        bind "x" { CloseFocus; SwitchToMode "Normal"; }
+    }
+    copy {
+        // COPY (yank) mode: reached from SCROLL with `v` (or a
+        // `SwitchToMode "Copy"` binding); the bottom bar titles this menu
+        // `YANK`. The cursor is drawn in reverse video
+        // and starts at the visible top-left; moving it out of the window
+        // scrolls the view along.
+        //   Space / v  start (or cancel) a selection
+        //   y          copy the selection to the clipboard and leave
+        //   Esc/Enter  leave without copying
+        bind "j" "Down" { CopyModeMoveDown; }
+        bind "k" "Up" { CopyModeMoveUp; }
+        bind "h" "Left" { CopyModeMoveLeft; }
+        bind "l" "Right" { CopyModeMoveRight; }
+        bind " " "v" { CopyModeToggleSelect; }
+        bind "y" { CopyModeYank; }
+        bind "Esc" { SwitchToMode "Normal"; }
+        bind "Enter" { SwitchToMode "Normal"; }
+        bind "Ctrl c" { SwitchToMode "Normal"; }
+    }
+    theme {
+        // 1-9 select a built-in theme (handled by the picker itself).
+        // From any non-locked mode, Ctrl+1..9 switch directly without opening
+        // the picker (needs a terminal that reports modified digits, e.g. the
+        // Kitty keyboard protocol).
+        // Esc/q/Ctrl y/Enter close the picker without changing the theme.
+        bind "Esc" "q" "Ctrl y" { SwitchToMode "Normal"; }
+        bind "Enter" { SwitchToMode "Normal"; }
+    }
+    // Global / multi-mode bindings are provided by zeg's built-in defaults and
+    // need not be listed here:
+    //   Ctrl+q lock (double-tap within 400ms detaches), Ctrl+u/Alt+m mouse,
+    //   Ctrl+v paste (in-memory clipboard), Ctrl+e explorer,
+    //   Ctrl+p/r/s/o/t/h/b/y mode switches, Ctrl+1..9 select a built-in theme,
+    //   Alt+f cycle floating focus (create if none), Alt+a tile floating, Alt+Ctrl+f new floating, Alt+n/Alt+r new pane, Alt+d new pane below, Alt+s stacked pane, Alt+m toggle mouse,
+    //   Alt+i/o move tab, Alt+h/l focus-or-tab, Alt+j/k move focus,
+    //   Alt+=/- resize, Alt+[/] swap layout, Alt+p next pane (hide floating), Alt+t next tab, Alt+Shift+p group marking.
+    // Note that the config parser does not understand `shared_except` /
+    // `shared` / `shared_among`, so writing those blocks would have no effect.
+
+}
+
+// Plugin aliases. `zeg plugin <alias>` and `LaunchOrFocusPlugin "<alias>"`
+// resolve through this map. Requires a restart to take effect.
+plugins {
+    tab-bar location="zeg:tab-bar"
+    status-bar location="zeg:status-bar"
+    compact-bar location="zeg:compact-bar"
+}
+
+// ---------------------------------------------------------------------------
+// Options
+//
+// Only the options below are implemented by zeg; any other option is ignored.
+// ---------------------------------------------------------------------------
+
+// Shell used for panes started without an explicit command.
+// Default: $SHELL
+//
+// default_shell "fish"
+
+// Working directory for panes started without an explicit cwd.
+// Default: the directory zeg was launched from (else $HOME)
+//
+// default_cwd ""
+
+// Draw frames around panes. (Requires restart)
+// Default: true
+//
+// pane_frames true
+
+// Enable/disable pane mouse interaction (selection, pane clicks, wheel).
+// When false, host mouse reporting is turned off so the terminal's native
+// text selection works again; pane clicks, wheel and the status-bar MOUSE
+// tile are disabled too. Re-enable with `Ctrl u` (ToggleMouseMode) or the
+// web terminal's "Enable mouse" button.
+// Default: true
+//
+// mouse_mode false
+
+// Input mode the session starts in: normal | locked
+// Default: normal
+//
+// default_mode "normal"
+
+// How many EXITED (saved) sessions to keep for resurrection. When a session
+// exits, the oldest saved sessions beyond this limit are deleted automatically.
+// Range: 0-99 (0 disables resurrectable sessions).
+// Default: 10
+exited_sessions_limit 10
+
+// What `q` in the SESSION menu does when other terminals are attached to the
+// same session.
+// Default (false): the quit is taken literally - the session and its pane
+// processes end, and every attached terminal goes with it. Nothing is detached
+// first.
+// true: try detaching first - when other terminals are still attached, the
+// requester only leaves and the session keeps running for them. Useful for
+// sessions shared with several people; single-user setups want the default.
+// (Requires restart)
+// Default: false
+//
+// quit_detach_when_shared true
+
+// Web gateway (`zeg web --serve`) bind defaults. These are used when the
+// corresponding CLI flag is not given (`--ip` / `--port`).
+// `web_bind_ip` / `web_bind_port` are the canonical names. The earlier
+// `web_gateway_ip` / `web_gateway_port` aliases are also accepted.
+// Defaults: 127.0.0.1 and 2010
+//
+// web_bind_ip "127.0.0.1"
+// web_bind_port 2010
+//
+// Advertised address used in `zeg web --status` URLs and the gateway's web
+// page (never for binding). Set this when nginx/frp terminates TLS in front of
+// the gateway, e.g. `https://zeg.example.com`; `wss://` is derived
+// automatically for WebSocket URLs. Aliases: `web_gateway_public_url`,
+// `web_host`. Default: the bind address (http://127.0.0.1:2010).
+//
+// web_public_url "https://zeg.example.com"
+
+// Theme used for the chrome (tab bar / status bar) and pane frames.
+//
+// `theme` is the base theme; `theme_dark` and `theme_light` are used on
+// dark / light host terminals respectively and fall back to `theme` when
+// unset. Use the built-in picker (Ctrl+y) to preview the built-in themes,
+// or define your own under `themes { ... }` below.
+//
+// Default: default
+//
+// theme "default"
+// theme_dark "default"
+// theme_light "default"
+
+// Directory searched for additional `*.kdl` theme files. (Requires restart)
+//
+// theme_dir "~/.config/zeg/themes"
+
+// Provide a command to execute when copying text. The selected text is piped
+// to the program's stdin. Use this for terminals that do not support the
+// OSC 52 control sequence. When unset, OSC 52 is used (and remains the only
+// clipboard mechanism on most platforms); on macOS `pbcopy` is used by
+// default as well, because Terminal.app ignores OSC 52 and Cmd+V would
+// otherwise paste stale content. Note the command runs on the machine hosting
+// zeg (the server): over SSH it only updates that host's clipboard, so zeg
+// additionally forwards OSC 52 to your terminal whenever SSH_CONNECTION /
+// SSH_TTY is set, and whenever a web client is attached.
+// Examples:
+//
+// copy_command "xclip -selection clipboard" // x11
+// copy_command "wl-copy"                    // wayland
+// copy_command "pbcopy"                     // osx (default when unset)
+
+// Choose the destination for copied text. Allows using the primary selection
+// buffer (on x11/wayland) instead of the system clipboard. Does not apply when
+// using copy_command. Options: system (default) | primary
+//
+// copy_clipboard "primary"
+
+// Automatically copy (and clear) the mouse selection when the mouse button is
+// released.
+// Default: true (set explicitly here so generated configs match the built-in
+// default).
+//
+// When false, releasing the mouse keeps the selection and you copy it with a
+// key bound to `Copy` (e.g. `bind "Alt c" { Copy; }` in `keybinds`). In the
+// same mode `Alt v` is bound to Paste automatically; in `scroll`/`search` it
+// leaves the menu first and then pastes; `Alt p` (next pane) is unaffected.
+//
+copy_on_select true
+
+// Define custom color themes here. Colors are 0-255 ANSI indexes or
+// "r g b" triples.
+//
+// themes {
+//     dracula {
+//         fg 248 248 242
+//         bg 40 42 54
+//         red 255 85 85
+//         green 80 250 123
+//         yellow 241 250 140
+//         blue 98 114 164
+//         magenta 255 121 198
+//         orange 255 184 108
+//         cyan 139 233 253
+//         black 0 0 0
+//         white 255 255 255
+//     }
+// }

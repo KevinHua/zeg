@@ -1,0 +1,4 @@
+#!/bin/sh
+# Rendered by install-launchd.sh. Keeps the frpc invocation in one place.
+set -eu
+exec "@FRPC_BIN@" -c "@FRPC_CONFIG@"

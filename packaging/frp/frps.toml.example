@@ -1,0 +1,35 @@
+# frp server (frps) configuration for the public relay.
+# Copy to /etc/frp/frps.toml (mode 0600) and replace the token.
+
+bindPort = 7000
+
+auth.method = "token"
+auth.token = "REPLACE_WITH_FRP_TOKEN"
+
+# Only allow the remote ports that are actually used. Add the SSH range if
+# the optional ssh proxy in frpc.toml.example is enabled.
+allowPorts = [
+  { start = 2010, end = 2010 },
+]
+
+log.to = "/var/log/frp/frps.log"
+log.level = "info"
+log.maxDays = 30
+
+# ---------------------------------------------------------------------------
+# Optional: HTTP vhost for path-prefix multi-tenancy
+# (`zeg.joey.net.cn/user/<uid>/`, see docs/zeg-web.md 7.2.2).
+# Expose this port ONLY to the TLS-terminating proxy (loopback/ClusterIP):
+#   * frp selects the tenant by Host + path prefix (frpc `locations`),
+#   * it never strips the prefix from the forwarded request.
+# ---------------------------------------------------------------------------
+#vhostHTTPPort = 8080
+#vhostHTTPTimeout = 60
+#
+## Per-tenant validation. frps calls back on Login/NewProxy; a plugin failure
+## rejects the client, so only enable it once the service is reachable.
+#[[httpPlugins]]
+#name = "zeg-portal-auth"
+#addr = "http://127.0.0.1:8099"
+#path = "/frp-auth"
+#ops  = ["Login", "NewProxy", "CloseProxy"]

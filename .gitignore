@@ -1,0 +1,74 @@
+# ── Zig build outputs ────────────────────────────────────────────────────────
+# Local build cache (Zig 0.14+ layout) and legacy cache location.
+.zig-cache/
+zig-cache/
+# `zig build install` / `--prefix zig-out` output tree (binary, WASM plugins,
+# web assets, shell completions, service templates).
+zig-out/
+
+# ── Fetched dependencies ─────────────────────────────────────────────────────
+# `zig fetch` extracts url dependencies (build.zig.zon) here; never commit them.
+zig-pkg/
+.zig-pkg/
+
+# ── Distribution artifacts (Makefile: dist / packages / installer(s)) ───────
+# dist/<target>/            per-target install trees
+# dist/package/             staging dir
+# dist/zeg-*.tar.gz         release archives
+# dist/SHA256SUMS           checksums
+# dist/zeg-installer*       universal installer / self-extractors
+dist/
+
+# ── Test / scratch output ────────────────────────────────────────────────────
+# Binary produced by `zig build test` helpers and manual smoke tests.
+zeg
+zeg.exe
+test_open
+tmp/
+.tmp/
+*.tmp
+*.log
+*.trace
+core
+core.*
+*.core
+
+# ── Native artifacts (in case of ad-hoc `zig build-lib`/`build-exe`) ────────
+*.o
+*.obj
+*.a
+*.lib
+*.dylib
+*.so
+*.so.*
+*.dll
+*.pdb
+*.wasm
+# But keep committed prebuilt/plugin WASM sources if any are added under src/,
+# so re-include them explicitly:
+!src/**/*.wasm
+
+# ── Editors / IDEs ───────────────────────────────────────────────────────────
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+\#*\#
+.\#*
+
+# ── Tooling / local environment ──────────────────────────────────────────────
+.env
+.env.local
+*.local
+compile_commands.json
+.gdb_history
+perf.data*
+callgrind.out.*
+
+# ── macOS metadata ───────────────────────────────────────────────────────────
+.DS_Store
+.AppleDouble
+.LSOverride
+._*

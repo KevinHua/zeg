@@ -1,0 +1,54 @@
+# frp client configuration for the host that runs `zeg web --serve`.
+# Copy to /etc/frpc.toml (mode 0600) and replace the placeholders.
+# Do NOT commit the real token.
+#
+# frpc must be **0.52.0 or newer** (first release with the TOML config format);
+# 0.72.0 is recommended because the hosted relay runs it. `zeg web
+# --install/--login` reuses any supported binary, replaces only < 0.52.
+
+serverAddr = "frp.example.com"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "REPLACE_WITH_FRP_TOKEN"
+
+transport.tls.enable = true
+
+# The gateway listens on 127.0.0.1:2010. Expose it only through frps and a
+# TLS-terminating reverse proxy (see packaging/nginx/zeg-web.conf.example).
+# localPort and remotePort are independent: remotePort is the port frps listens
+# on and can be any free port allowed by frps (allowPorts) and the firewall.
+[[proxies]]
+name = "zeg-web"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 2010
+remotePort = 2010
+
+# Optional: administrative SSH through the same relay.
+# Delete this block if you do not need it, and add 7100 to frps allowPorts.
+#[[proxies]]
+#name = "ssh"
+#type = "tcp"
+#localIP = "127.0.0.1"
+#localPort = 22
+#remotePort = 7100
+
+# ---------------------------------------------------------------------------
+# Alternative: HTTP vhost + path prefix (one public host, many users).
+# `zeg web --install --frp-mode http --frp-user <name> --frp-user-token <T>`
+# writes this form for you. frp routes on Host + `locations`; it never strips
+# the prefix, so the gateway must serve under the same one:
+#   zeg web --serve --public-url https://zeg.example.com/user/alice
+# ---------------------------------------------------------------------------
+#[[proxies]]
+#name = "zeg-web"
+#type = "http"
+#customDomains = ["zeg.example.com"]
+#locations = ["/user/alice/"]          # lowercase, trailing slash required
+#localIP = "127.0.0.1"
+#localPort = 2010
+#
+## Tenant identity for the frps auth plugin (`httpPlugins` -> Login/NewProxy).
+#metadatas.user = "alice"
+#metadatas.token = "REPLACE_WITH_TENANT_TOKEN"

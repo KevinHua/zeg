@@ -1,0 +1,16 @@
+[Unit]
+Description=zeg web gateway
+After=network.target
+
+[Service]
+Type=simple
+# The gateway accepts session tokens on its own. Signed portal auth (the
+# X-Zeg-Auth header) is turned on per host with --require-signed-auth, or off
+# with --no-require-signed-auth; how it is produced is maintainer-only docs.
+ExecStart=@ZEG_BIN@ web --serve --no-daemonize --port @ZEG_PORT@
+WorkingDirectory=@WORKDIR@
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

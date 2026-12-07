@@ -1,0 +1,4 @@
+[submodule "zeg-web-gateway-lib"]
+	path = zeg-web-gateway-lib
+	url = https://github.com/KevinHua/zeg-web-gateway-lib.git
+	ignore = all

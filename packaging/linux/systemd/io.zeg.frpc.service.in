@@ -1,0 +1,13 @@
+[Unit]
+Description=frp client for zeg web
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=@FRPC_BIN@ -c @FRPC_CONFIG@
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

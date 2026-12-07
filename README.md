@@ -13,17 +13,17 @@ zeg 0.1.0 — A tiny terminal multiplexer, made with Zig and built for ease.
 ## Highlights
 
 - **Tiny footprint.** One self-contained binary holds the client, the session
-  server, the built-in plugins and the browser terminal. Measured on macOS
-  arm64 with the release build and one session with one shell pane (Zellij
-  0.44.3 from Homebrew):
+  server, the built-in plugins and the browser terminal. Release builds are
+  ~3.5 MB on Linux x86_64 (sizes vary slightly by target). The comparison below
+  uses one session with one shell pane; Zellij is 0.44.3 from Homebrew:
 
   | | zeg 0.1.0 | Zellij 0.44.3 |
   | --- | ---: | ---: |
-  | Binary size | **2.3 MB** | 39 MB |
+  | Binary size (release, stripped) | **~3.5 MB** | 39 MB |
   | Server RSS (`ps`) | **~8.5 MB** | ~95 MB |
 
-  RSS is the session server process for one pane; the client is separate and
-  smaller. Numbers vary by platform and workload.
+  RSS is the session server process for one pane (measured on macOS arm64); the
+  client is separate and smaller. Numbers vary by platform and workload.
 
 - **Correct wide text.** Wide glyphs get the right number of cells — emoji and
   flags, skin-tone modifiers, zero-width joiners and variation selectors, and

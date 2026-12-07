@@ -41,7 +41,7 @@ DIST_TARGETS := \
 	aarch64-linux-musl
 
 .PHONY: all build release install install-dist test clean dist packages installer installers deploy help \
-	lib-ignore lib-bump lib-pull github-sync github-reset github-hook
+	lib-ignore lib-bump lib-pull github-sync
 
 all: build
 
@@ -125,27 +125,22 @@ lib-pull:
 	@test -d "zeg-web-gateway-lib/vendor/$$($(ZIG) version 2>/dev/null)/x86_64-linux-gnu" \
 		|| echo "note: no archives for this exact Zig version; build.zig falls back to the same minor (see AGENTS.md)"
 
-# ── Public mirror ───────────────────────────────────────────────────────────
+# ── Public mirror (one entry point) ─────────────────────────────────────────
 #
 # https://github.com/KevinHua/zeg never receives this repository's history:
 # `public` is a parentless snapshot branch refreshed from `main`, one commit per
 # run. `zeg-web-gateway-lib` is published with its full history because the
 # snapshot's gitlink names a commit that must exist upstream. Plumbing only, so
 # the working tree and the current branch are never touched.
-# See docs/github-publish.md in the superproject.
-
+#
+# Only the common action lives here. Rewriting the published history and
+# installing the pre-push hook are release chores: run them from the repository
+# root (`make github-reset`, `make github-hook`), which call
+# `tools/github-sync.sh {reset,hook}` directly. See docs/github-publish.md.
 
 ## github-sync — push zeg-web-gateway-lib + the `public` snapshot to GitHub
 github-sync:
 	sh tools/github-sync.sh sync
-
-## github-reset — republish as one root commit (CONFIRM=1; rewrites GitHub history)
-github-reset:
-	sh tools/github-sync.sh reset
-
-## github-hook — install the pre-push hook that runs github-sync automatically
-github-hook:
-	sh tools/github-sync.sh hook
 
 # ── Distribution builds ──────────────────────────────────────────────────────
 

@@ -41,7 +41,7 @@ DIST_TARGETS := \
 	aarch64-linux-musl
 
 .PHONY: all build release install install-dist test clean dist packages installer installers deploy help \
-	lib-ignore lib-bump github-init github-sync github-reset github-hook
+	lib-ignore lib-bump lib-pull github-sync github-reset github-hook
 
 all: build
 
@@ -108,6 +108,23 @@ lib-bump:
 	git update-index --assume-unchanged zeg-web-gateway-lib
 	@echo "staged: $$(git rev-parse --short :zeg-web-gateway-lib) (commit it explicitly)"
 
+## lib-pull    — fetch/refresh the zeg-web-gateway-lib submodule (the .a archives)
+# The archives are what `build.zig` links; a clone that skipped `--recurse-submodules`
+# has an empty directory and the build stops with "no archive for <zig>". This
+# checks out the commit `zeg` records (reproducible; `LIB_LATEST=1` follows the
+# lib's own default branch instead), then reports which Zig versions are
+# available, so a version mismatch is visible before `zig build`.
+lib-pull:
+	git submodule update --init $(if $(LIB_LATEST),--remote,) --checkout zeg-web-gateway-lib
+	@printf 'lib at %s\n' "$$(git -C zeg-web-gateway-lib log -1 --format='%h %s')"
+	@printf 'compiler: Zig %s\n' "$$($(ZIG) version 2>/dev/null || echo 'not found')"
+	@for d in zeg-web-gateway-lib/vendor/*/; do \
+		[ -d "$$d" ] || continue; \
+		printf '  available: %s (%s targets)\n' "$$(basename "$$d")" "$$(ls -1 "$$d" | wc -l | tr -d ' ')"; \
+	done
+	@test -d "zeg-web-gateway-lib/vendor/$$($(ZIG) version 2>/dev/null)/x86_64-linux-gnu" \
+		|| echo "note: no archives for this exact Zig version; build.zig falls back to the same minor (see AGENTS.md)"
+
 # ── Public mirror ───────────────────────────────────────────────────────────
 #
 # https://github.com/KevinHua/zeg never receives this repository's history:
@@ -117,9 +134,6 @@ lib-bump:
 # the working tree and the current branch are never touched.
 # See docs/github-publish.md in the superproject.
 
-## github-init — publish the first `import: zeg source` snapshot to GitHub
-github-init:
-	sh tools/github-sync.sh init
 
 ## github-sync — push zeg-web-gateway-lib + the `public` snapshot to GitHub
 github-sync:

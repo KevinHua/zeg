@@ -6,10 +6,13 @@
 # source` commit, and every later run appends exactly one commit whose tree is
 # `main`'s tree.
 #
-#   sh tools/github-sync.sh init   # first publication: the parentless root commit
-#   sh tools/github-sync.sh sync   # afterwards (this is what the pre-push hook runs)
+#   sh tools/github-sync.sh sync   # push lib + one snapshot commit (the pre-push hook runs this)
 #   sh tools/github-sync.sh reset  # start over: one root commit, force-pushed (CONFIRM=1)
 #   sh tools/github-sync.sh hook   # install/refresh .git/hooks/pre-push
+#
+# A fresh clone has no local `public` branch (it is never pushed to `origin`):
+# `sync` adopts the snapshot GitHub already holds, and only `reset` starts a new
+# history from scratch.
 #
 # `zeg-web-gateway-lib` is published with its full history, because the
 # snapshot's gitlink names a concrete commit and a gitlink is only resolvable
@@ -126,29 +129,36 @@ push_snapshot() {
 
 # ── modes ───────────────────────────────────────────────────────────────────
 
-do_init() {
-    if git rev-parse -q --verify "$SNAPSHOT_REF" >/dev/null; then
-        die "$SNAPSHOT_REF already exists (root $(git rev-list --max-parents=0 "$SNAPSHOT_REF" | head -n 1)); use 'sync'"
-    fi
-    push_lib
-    tree=$(snapshot_tree "$LIB_SHA")
-    log "snapshot tree $(short "$tree") from $BRANCH $(short "refs/heads/$BRANCH") ($(subject "refs/heads/$BRANCH"))"
+# `public` never leaves this machine, so every fresh clone starts without it.
+# Adopt the snapshot GitHub already holds instead of inventing a new root (that
+# would force-push over the published history on every new clone).
+ensure_snapshot_ref() {
+    ADOPT_DRY=0
+    git rev-parse -q --verify "$SNAPSHOT_REF" >/dev/null && return 0
     if dry; then
-        log "[dry-run] would create $SNAPSHOT_REF as a parentless commit '$ROOT_MESSAGE'"
-        push_snapshot
+        log "[dry-run] would adopt $REMOTE/$BRANCH as $SNAPSHOT_REF"
+        ADOPT_DRY=1
         return 0
     fi
-    new=$(git commit-tree "$tree" -m "$ROOT_MESSAGE")
-    git update-ref "$SNAPSHOT_REF" "$new"
-    log "created $SNAPSHOT_REF $(short "$new"): $ROOT_MESSAGE ($(git rev-list --count "$new") commit, $(git rev-list --objects "$new" | wc -l) objects)"
-    push_snapshot
+    git fetch -q "$REMOTE" "+refs/heads/$BRANCH:refs/remotes/$REMOTE/$BRANCH" 2>/dev/null \
+        || die "no local $SNAPSHOT_REF and $REMOTE/$BRANCH is unreachable; check the remote, or start over with CONFIRM=1 reset"
+    remote_head=$(git rev-parse "refs/remotes/$REMOTE/$BRANCH")
+    root=$(git rev-list --max-parents=0 "$remote_head" | head -n 1)
+    [ "$(subject "$root")" = "$ROOT_MESSAGE" ] \
+        || die "$REMOTE/$BRANCH is not a '$ROOT_MESSAGE' snapshot; start over with CONFIRM=1 reset"
+    git update-ref "$SNAPSHOT_REF" "$remote_head"
+    log "adopted $REMOTE/$BRANCH ($(short "$remote_head"), $(git rev-list --count "$remote_head") commits) as $SNAPSHOT_REF"
 }
 
 do_sync() {
-    git rev-parse -q --verify "$SNAPSHOT_REF" >/dev/null \
-        || die "no $SNAPSHOT_REF yet; run first: sh tools/github-sync.sh init"
+    ensure_snapshot_ref
     push_lib
     tree=$(snapshot_tree "$LIB_SHA")
+    if [ "$ADOPT_DRY" = 1 ]; then
+        log "[dry-run] would then add one snapshot commit with the tree of refs/heads/$BRANCH"
+        push_snapshot
+        return 0
+    fi
     parent=$(git rev-parse "$SNAPSHOT_REF")
     if [ "$(git rev-parse "$parent^{tree}")" = "$tree" ]; then
         log "no source change: $BRANCH $(short "refs/heads/$BRANCH") has the same tree as $SNAPSHOT_REF $(short "$parent")"
@@ -183,10 +193,13 @@ do_sync() {
 do_reset() {
     [ "${CONFIRM:-0}" = 1 ] \
         || die "reset rewrites the published history; re-run with CONFIRM=1"
-    git rev-parse -q --verify "$SNAPSHOT_REF" >/dev/null \
-        || die "no $SNAPSHOT_REF yet; use 'init' for the first publication"
-    old=$(git rev-parse "$SNAPSHOT_REF")
-    log "dropping $(git rev-list --count "$old") published commit(s), root $(short "$(git rev-list --max-parents=0 "$old" | head -n 1)")"
+    if git rev-parse -q --verify "$SNAPSHOT_REF" >/dev/null; then
+        old=$(git rev-parse "$SNAPSHOT_REF")
+        log "dropping $(git rev-list --count "$old") published commit(s), root $(short "$(git rev-list --max-parents=0 "$old" | head -n 1)")"
+    else
+        old=
+        log "no local $SNAPSHOT_REF; starting a new published history"
+    fi
     push_lib
     tree=$(snapshot_tree "$LIB_SHA")
     if dry; then
@@ -194,7 +207,11 @@ do_reset() {
         return 0
     fi
     new=$(git commit-tree "$tree" -m "$ROOT_MESSAGE")
-    git update-ref "$SNAPSHOT_REF" "$new" "$old"
+    if [ -n "$old" ]; then
+        git update-ref "$SNAPSHOT_REF" "$new" "$old"
+    else
+        git update-ref "$SNAPSHOT_REF" "$new"
+    fi
     log "reset $SNAPSHOT_REF -> $(short "$new") (1 commit, $(git rev-list --objects "$new" | wc -l | tr -d ' ') objects)"
     # Refresh the lease first: the snapshot we are about to overwrite is whatever
     # the remote holds now, not what we last fetched.
@@ -241,9 +258,8 @@ HOOK
 }
 
 case $MODE in
-    init) do_init ;;
     sync) do_sync ;;
     reset) do_reset ;;
     hook) do_hook ;;
-    *) die "unknown mode '$MODE'; use init, sync, reset or hook" ;;
+    *) die "unknown mode '$MODE'; use sync, reset or hook" ;;
 esac

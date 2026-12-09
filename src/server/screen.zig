@@ -8838,11 +8838,12 @@ pub const ScreenThread = struct {
             // the previous frame's content in the extra rows below. Each
             // rendered row already clears to the physical EOL (\x1b[0K), so
             // only the extra *rows* are left. Reset SGR first so the erase
-            // uses the default background. Even when the terminal is exactly
-            // `rows` tall the CUP clamps to the last row, which the frame then
-            // redraws — all inside the synchronized-output block below.
+            // uses the default background. Start the erase at the last row
+            // rather than `rows + 1`: that row is redrawn right below anyway,
+            // and a CUP past the bottom is clamped by most terminals but makes
+            // some of them scroll — never address a cell that does not exist.
             var clear_buf: [32]u8 = undefined;
-            const clear_seq = std.fmt.bufPrint(&clear_buf, "\x1b[0m\x1b[{d};1H\x1b[0J", .{rows + 1}) catch "";
+            const clear_seq = std.fmt.bufPrint(&clear_buf, "\x1b[0m\x1b[{d};1H\x1b[0J", .{@max(rows, 1)}) catch "";
             if (clear_seq.len > 0) try output.write(clear_seq);
         }
 
@@ -9542,15 +9543,26 @@ pub const ScreenThread = struct {
                     self.cursor_shown = false;
                 }
             } else {
+                // Park the host cursor on the focused pane's cell even when the
+                // app hid it (pi, vim, nano draw their own). Terminals anchor
+                // IME composition (and `CSI 6n` replies) to their cursor:
+                // skipping the CUP left it wherever the last chrome write put
+                // it — the status bar fills the bottom row and ends with
+                // `\x1b[0K`, so it stopped at the bottom-right cell in
+                // wrap-pending state. Every IME preview character typed there
+                // wrapped and scrolled the whole window up a line, which in
+                // turn cancelled the composition, so composing Chinese in pi
+                // crept the window upward. `?25l` still hides the block.
+                var cup_buf: [16]u8 = undefined;
+                const cup_seq = std.fmt.bufPrint(&cup_buf, "\x1b[{d};{d}H", .{ cursor_row + 1, cursor_col + 1 }) catch "";
+                if (cup_seq.len > 0) try output.write(cup_seq);
                 if (active_cursor_hidden) {
-                    // The focused app hid its cursor; keep it hidden so a stray
-                    // blinking block does not appear on its input/status line.
+                    // The focused app hid its cursor; keep the block hidden so a
+                    // stray blinking square does not appear on its input line.
+                    // The CUP above still docks the host cursor on the caret.
                     try output.write("\x1b[?25l");
                     self.cursor_shown = false;
                 } else {
-                    var cup_buf: [16]u8 = undefined;
-                    const cup_seq = std.fmt.bufPrint(&cup_buf, "\x1b[{d};{d}H", .{ cursor_row + 1, cursor_col + 1 }) catch "";
-                    if (cup_seq.len > 0) try output.write(cup_seq);
                     // Only (re)enable visibility/blink when the cursor was
                     // hidden: re-sending `?25h`/`?12h` every frame resets the
                     // terminal's blink phase and makes the cursor flicker on
@@ -11329,6 +11341,49 @@ fn renderOnceCapture(st: *ScreenThread, server_ch: anytype) ![]const u8 {
         .render_to_all_clients => |content| return content,
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "zeg server screen 隐藏光标的窗格仍把宿主光标停在窗格光标处" {
+    const tbus = @import("thread_bus.zig");
+    const ServerInstruction = tbus.ServerInstruction;
+    var screen_ch = tbus.Channel(ScreenInstruction).init(std.testing.allocator);
+    defer screen_ch.deinit();
+    var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
+    defer server_ch.deinit();
+    const senders = tbus.ThreadSenders{
+        .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
+    };
+    var st = ScreenThread.init(std.testing.allocator, Bus(ScreenInstruction).init(&screen_ch, senders), "cursor-hidden");
+    defer st.deinit();
+
+    try st.tab_manager.newTabWithPane(80, 22, "");
+    const tab = st.tab_manager.activeTab().?;
+    const tp = tab.getPane(tab.active_pane_id.?).?;
+    tp.processBytes("pi> ");
+
+    // A full-screen app (pi, vim, nano) draws its own cursor and hides the
+    // host one. The frame must still dock the host cursor on the pane's cell:
+    // terminals anchor IME composition (and `CSI 6n` replies) to their cursor.
+    // Leaving it at the end of the status bar — the bottom-right cell, in
+    // wrap-pending state — made every IME preview character wrap and scroll
+    // the whole window up a line, which cancelled the composition.
+    const visible_cup = blk: {
+        const content = try renderOnceCapture(&st, &server_ch);
+        defer std.testing.allocator.free(content);
+        break :blk lastCursorCup(content) orelse return error.TestUnexpectedResult;
+    };
+    tp.processBytes("\x1b[?25l");
+    try std.testing.expect(tp.cursor_hidden);
+    const content = try renderOnceCapture(&st, &server_ch);
+    defer std.testing.allocator.free(content);
+    const hidden_cup = lastCursorCup(content) orelse return error.TestUnexpectedResult;
+    // Hiding the block must not move the host cursor elsewhere...
+    try std.testing.expectEqual(visible_cup.row, hidden_cup.row);
+    try std.testing.expectEqual(visible_cup.col, hidden_cup.col);
+    // ...and the parked cell is inside the pane, never the status bar's row.
+    try std.testing.expect(hidden_cup.row < st.rows);
+    // The block itself stays hidden, so it never blinks over the app's own.
+    try std.testing.expect(std.mem.endsWith(u8, content, "\x1b[?25l\x1b[?2026l"));
 }
 
 test "zeg server screen 堆叠焦点陈旧时光标跟随可见窗格" {

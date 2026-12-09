@@ -106,6 +106,27 @@ const C = struct {
     extern "c" fn getuid() u32;
 };
 
+/// Write `data` to the host terminal, retrying short writes and `EINTR`.
+///
+/// A render frame is one `write(2)`; when the tty driver accepts only part of
+/// it (busy terminal, slow link) the tail — the `\x1b[0J`-cleared status bar
+/// row and the `CSI ?2026 l` that ends the synchronized-output block — would be
+/// dropped, leaving the client with a half-painted frame and a terminal stuck
+/// waiting for the frame to finish. That reads as a flickering bottom bar while
+/// a full-screen app streams, so the remainder must be written out.
+pub fn writeStdout(data: []const u8) void {
+    var written: usize = 0;
+    while (written < data.len) {
+        const n = C.write(1, data.ptr + written, data.len - written);
+        if (n < 0) {
+            const err = std.posix.errno(@as(isize, n));
+            if (err == .INTR) continue;
+            return;
+        }
+        written += @as(usize, @intCast(n));
+    }
+}
+
 /// SIGWINCH signal handler — sets atomic flag.
 fn handleSigwinch(_: std.posix.SIG) callconv(.c) void {
     sigwinch_received.store(true, .monotonic);
@@ -865,8 +886,9 @@ pub fn runClient(allocator: std.mem.Allocator, socket_path: []const u8, session_
                         log("Client render dropped: terminal resize pending ({d} bytes)", .{r.content.len});
                     } else {
                         log("Client render len={d}", .{r.content.len});
-                        const written = C.write(1, r.content.ptr, r.content.len);
-                        log("Client render wrote {d} bytes to stdout", .{written});
+                        const before = r.content.len;
+                        writeStdout(r.content);
+                        log("Client render wrote {d} bytes to stdout", .{before});
                     }
                 },
                 .exit => |e| {

@@ -187,6 +187,12 @@ const C = struct {
     extern "c" fn mkdir(path: [*:0]const u8, mode: u32) i32;
 };
 
+/// Replace a cached chrome row with `bytes` (capacity is reused).
+fn cacheRow(slot: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) void {
+    slot.clearRetainingCapacity();
+    slot.appendSlice(allocator, bytes) catch {};
+}
+
 /// Write bytes to a file at the given path, creating or truncating.
 fn writeFile(path: []const u8, content: []const u8) void {
     const allocator = std.heap.page_allocator;
@@ -1674,12 +1680,47 @@ pub const ScreenThread = struct {
     /// next render. Prevents ghost content from the previous tab from
     /// persisting between the old tab's last render and the new tab's first.
     clear_screen_on_next_render: bool = false,
+    /// Last bytes written for the two chrome rows (tab bar at row 1, status bar
+    /// at the last row), plus the geometry they were rendered for.
+    ///
+    /// Pane content changes on nearly every frame while a full-screen app
+    /// streams (pi's thinking output, vim redraws) but the chrome usually does
+    /// not. Re-emitting `CUP` + `EL` + the whole bar per frame makes those rows
+    /// visibly clear and repaint on terminals that do not implement
+    /// synchronized output (DECSET 2026) — read as a flickering status bar
+    /// while pi streams. Identical rows are skipped entirely: a row that is
+    /// never written cannot flicker.
+    chrome_cache: ChromeCache = .{},
+    /// Shared screen size (`cols`/`rows`) of the last frame. Only used to
+    /// decide whether the rows below a shrunken shared screen still need
+    /// erasing.
+    last_frame_cols: usize = 0,
+    last_frame_rows: usize = 0,
     /// Whether the host terminal's cursor was shown (and blink enabled) by the
     /// previous frame. Re-emitting `CSI ?25h`/`?12h` on every render resets the
     /// terminal's blink phase, which reads as a flickering/jumping cursor on
     /// frequent repaints (mouse hover, wheel scroll). Only re-emit when the
     /// cursor was previously hidden; always reposition with CUP.
     cursor_shown: bool = false,
+
+    /// Cached chrome rows, so an unchanged tab/status bar is not rewritten.
+    const ChromeCache = struct {
+        tab_bar: std.ArrayList(u8) = .empty,
+        status_bar: std.ArrayList(u8) = .empty,
+        /// Geometry the cached rows were rendered for; a resize must repaint.
+        cols: usize = 0,
+        rows: usize = 0,
+        /// Attached-client count when the cache was filled: a client that
+        /// joins at an unchanged geometry has a blank screen of its own.
+        clients: usize = 0,
+        /// False until a frame has been delivered at least once.
+        valid: bool = false,
+
+        fn deinit(self: *ChromeCache, allocator: std.mem.Allocator) void {
+            self.tab_bar.deinit(allocator);
+            self.status_bar.deinit(allocator);
+        }
+    };
 
     const ClientState = struct {
         cols: usize = 80,
@@ -1949,6 +1990,7 @@ pub const ScreenThread = struct {
         self.rename_input.deinit(self.allocator);
         self.search_buffer.deinit(self.allocator);
         self.clipboard_buffer.deinit(self.allocator);
+        self.chrome_cache.deinit(self.allocator);
         if (self.default_cwd) |c| self.allocator.free(c);
         self.stopHintTimer();
         if (self.saved_pane_title) |t| self.allocator.free(t);
@@ -8811,6 +8853,16 @@ pub const ScreenThread = struct {
         var output = Output.init(self.allocator);
         defer output.deinit();
 
+        // Whether the two chrome rows must be rewritten this frame. A row whose
+        // bytes did not change is skipped (see `chrome_cache`): the tab bar and
+        // the status bar are otherwise cleared and repainted on every frame,
+        // which flickers on terminals without synchronized output while a
+        // full-screen app (pi) streams content.
+        var chrome_dirty = !self.chrome_cache.valid or
+            self.chrome_cache.cols != cols or
+            self.chrome_cache.rows != rows or
+            self.chrome_cache.clients != self.clients.count();
+
         // Wrap the whole frame in synchronized output (DECSET 2026) so terminals
         // that support it present the pane content and the chrome (tab/status
         // bar) atomically. Without this the status bar can be seen clearing and
@@ -8831,7 +8883,8 @@ pub const ScreenThread = struct {
             self.clear_screen_on_next_render = false;
             // Full clear: forget the tracked cursor state so it is re-shown.
             self.cursor_shown = false;
-        } else if (rows > 0) {
+            chrome_dirty = true;
+        } else if (rows > 0 and (rows < self.last_frame_rows or cols < self.last_frame_cols)) {
             // Erase everything below the shared (min-across-clients) screen.
             // The frame only redraws rows 0..rows-1, so when a smaller client
             // joins or shrinks the shared size, a larger terminal would keep
@@ -8842,9 +8895,14 @@ pub const ScreenThread = struct {
             // rather than `rows + 1`: that row is redrawn right below anyway,
             // and a CUP past the bottom is clamped by most terminals but makes
             // some of them scroll — never address a cell that does not exist.
+            //
+            // Emitted only when the shared size actually shrank: erasing from
+            // the last row wipes the status bar, so doing it on every frame
+            // would repaint the bar constantly (and undo the chrome cache).
             var clear_buf: [32]u8 = undefined;
             const clear_seq = std.fmt.bufPrint(&clear_buf, "\x1b[0m\x1b[{d};1H\x1b[0J", .{@max(rows, 1)}) catch "";
             if (clear_seq.len > 0) try output.write(clear_seq);
+            chrome_dirty = true;
         }
 
         // Occlusion-aware hover target: floating panes sit on top, so the
@@ -9337,7 +9395,16 @@ pub const ScreenThread = struct {
                 .session_title = self.session_title,
                 .flash_inverse = self.tab_flash_count > 0 and self.tab_flash_count % 2 == 1,
             };
+            const row_start = output.buffer.items.len;
             try tab_bar.renderToOutput(&output, cols);
+            // Same row as the previous frame? Drop it again: rewriting an
+            // unchanged row is pure repaint churn (see `chrome_cache`).
+            const rendered = output.buffer.items[row_start..];
+            if (!chrome_dirty and std.mem.eql(u8, rendered, self.chrome_cache.tab_bar.items)) {
+                output.buffer.shrinkRetainingCapacity(row_start);
+            } else {
+                cacheRow(&self.chrome_cache.tab_bar, self.allocator, rendered);
+            }
 
             if (fullscreen_title) |s| self.allocator.free(s);
         }
@@ -9376,7 +9443,16 @@ pub const ScreenThread = struct {
                 .alt_expanded = render_now_ms < self.status_alt_expanded_until_ms,
                 .menu_layout = &self.status_menu_layout,
             };
+            const row_start = output.buffer.items.len;
             status_cursor_col = try status_bar.renderToOutput(&output, rows, cols);
+            // Skipping the write keeps every clickable span published (the
+            // layout was just rebuilt above) while leaving the row untouched.
+            const rendered = output.buffer.items[row_start..];
+            if (!chrome_dirty and std.mem.eql(u8, rendered, self.chrome_cache.status_bar.items)) {
+                output.buffer.shrinkRetainingCapacity(row_start);
+            } else {
+                cacheRow(&self.chrome_cache.status_bar, self.allocator, rendered);
+            }
         }
 
         // Position cursor at the active terminal pane's cursor position,
@@ -9585,6 +9661,15 @@ pub const ScreenThread = struct {
                 };
             }
         }
+
+        // The frame is on its way: remember what the chrome rows now show (and
+        // at which geometry), so the next frame can skip identical chrome.
+        self.chrome_cache.cols = cols;
+        self.chrome_cache.rows = rows;
+        self.chrome_cache.clients = self.clients.count();
+        self.chrome_cache.valid = true;
+        self.last_frame_cols = cols;
+        self.last_frame_rows = rows;
 
         // Stream pane contents to `zeg subscribe` clients (no-op when none).
         self.notifyRenderSubscribers(false);
@@ -9916,6 +10001,9 @@ pub const ScreenThread = struct {
             if (client_id >= self.next_client_id) {
                 self.next_client_id = client_id + 1;
             }
+            // A fresh terminal starts blank: the cached chrome must not be
+            // skipped for it, even when the shared size does not change.
+            self.chrome_cache.valid = false;
         }
         return client_id;
     }
@@ -11786,4 +11874,109 @@ test "zeg server screen 客户端上报的终端尺寸被限幅" {
     try std.testing.expectEqual(MAX_TERMINAL_COLS, clampTerminalDim(1 << 20, MAX_TERMINAL_COLS));
     try std.testing.expectEqual(@as(usize, 1), clampTerminalDim(0, MAX_TERMINAL_ROWS));
     try std.testing.expectEqual(MAX_TERMINAL_ROWS, clampTerminalDim(1 << 20, MAX_TERMINAL_ROWS));
+}
+
+test "zeg server screen 窗格滚动时不重画未变化的装饰栏" {
+    const tbus = @import("thread_bus.zig");
+    const ServerInstruction = tbus.ServerInstruction;
+    var screen_ch = tbus.Channel(ScreenInstruction).init(std.testing.allocator);
+    defer screen_ch.deinit();
+    var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
+    defer server_ch.deinit();
+    const senders = tbus.ThreadSenders{
+        .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
+    };
+    var st = ScreenThread.init(std.testing.allocator, Bus(ScreenInstruction).init(&screen_ch, senders), "chrome-cache");
+    defer st.deinit();
+
+    // Default screen 80x24 with a 22-row content area: the chrome rows are 1
+    // (tab bar) and 24 (status bar).
+    try st.tab_manager.newTabWithPane(80, 22, "");
+    const tab = st.tab_manager.activeTab().?;
+    const tp = tab.getPane(tab.active_pane_id.?).?;
+    tp.processBytes("pi> ");
+
+    // Frames render once per input event, so drop anything still queued from
+    // the setup: `renderFresh` renders and returns *that* frame.
+    const bar_row = "\x1b[24;1H";
+
+    {
+        const content = try renderFresh(&st, &server_ch);
+        defer std.testing.allocator.free(content);
+        try std.testing.expect(std.mem.indexOf(u8, content, "\x1b[1;1H") != null);
+        try std.testing.expect(std.mem.indexOf(u8, content, bar_row) != null);
+    }
+
+    // A streaming app (pi's thinking output) changes the pane and nothing
+    // else. Repainting the chrome rows would clear and redraw the status bar
+    // on every frame — the flicker seen on terminals without DECSET 2026.
+    for (0..3) |_| {
+        tp.processBytes("thinking about the next step\r\n");
+        const content = try renderFresh(&st, &server_ch);
+        defer std.testing.allocator.free(content);
+        try std.testing.expect(std.mem.indexOf(u8, content, bar_row) == null);
+        try std.testing.expect(std.mem.indexOf(u8, content, "\x1b[1;1H") == null);
+        // The pane itself is still repainted, in one synchronized block, with
+        // the host cursor docked on the pane.
+        try std.testing.expect(std.mem.indexOf(u8, content, "thinking about") != null);
+        try std.testing.expect(std.mem.startsWith(u8, content, "\x1b[?2026h"));
+        try std.testing.expect(std.mem.endsWith(u8, content, "\x1b[?2026l"));
+    }
+
+    // A real status-bar change (here: the input mode) repaints that row.
+    st.mode = .pane;
+    {
+        const content = try renderFresh(&st, &server_ch);
+        defer std.testing.allocator.free(content);
+        try std.testing.expect(std.mem.indexOf(u8, content, bar_row) != null);
+    }
+    // ...and then goes back to being left alone, while the tab bar stays
+    // untouched throughout.
+    {
+        const content = try renderFresh(&st, &server_ch);
+        defer std.testing.allocator.free(content);
+        try std.testing.expect(std.mem.indexOf(u8, content, bar_row) == null);
+        try std.testing.expect(std.mem.indexOf(u8, content, "\x1b[1;1H") == null);
+    }
+
+    // A resize changes the bar layout: never serve it from the cache.
+    st.rows = 26;
+    st.cols = 100;
+    {
+        const content = try renderFresh(&st, &server_ch);
+        defer std.testing.allocator.free(content);
+        try std.testing.expect(std.mem.indexOf(u8, content, "\x1b[26;1H") != null);
+        try std.testing.expect(std.mem.indexOf(u8, content, "\x1b[1;1H") != null);
+    }
+
+    // A client joining has a blank terminal of its own, so the cached chrome is
+    // dropped even when the shared size does not change.
+    _ = st.getOrCreateClient(7);
+    {
+        const content = try renderFresh(&st, &server_ch);
+        defer std.testing.allocator.free(content);
+        try std.testing.expect(std.mem.indexOf(u8, content, "\x1b[26;1H") != null);
+    }
+}
+
+/// Render one frame and return it, discarding frames that the setup queued
+/// earlier (a capture would otherwise return the oldest one and read stale
+/// chrome state).
+fn renderFresh(st: *ScreenThread, server_ch: anytype) ![]const u8 {
+    const tbus = @import("thread_bus.zig");
+    try st.renderToBus();
+    // Sentinels separate "frames still queued" from the frame just rendered.
+    try server_ch.send(.{ .broadcast_mouse_mode = true });
+    var last: ?[]const u8 = null;
+    while (server_ch.receive()) |msg| {
+        if (msg == .broadcast_mouse_mode) break;
+        switch (msg) {
+            .render_to_all_clients => |content| {
+                if (last) |prev| std.testing.allocator.free(prev);
+                last = content;
+            },
+            else => tbus.freeServerInstruction(std.testing.allocator, msg),
+        }
+    }
+    return last orelse error.TestUnexpectedResult;
 }

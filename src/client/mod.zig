@@ -150,7 +150,7 @@ pub fn startInteractiveClient(allocator: std.mem.Allocator, socket_path: []const
 
                 switch (parsed) {
                     .render => |r| {
-                        _ = client_session.C.write(1, r.content.ptr, r.content.len);
+                        client_session.writeStdout(r.content);
                     },
                     .exit => {
                         break;

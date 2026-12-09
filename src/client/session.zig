@@ -217,6 +217,9 @@ pub const ClientSession = struct {
     /// longer matches the frame's width, so the frame is dropped. The flush
     /// then forces one repaint even if the final size equals the last one.
     dropped_frame_while_resizing: bool = false,
+    /// Last time an oversized frame was dropped and our size re-asserted (see
+    /// `shouldDropFrame`); rate-limits the self-healing resize message.
+    overflow_resize_ms: i64 = 0,
 
     /// Quiet period (milliseconds) a terminal resize has to stay stable before
     /// it is sent to the server. Rapid SIGWINCH bursts while a window is
@@ -224,6 +227,11 @@ pub const ClientSession = struct {
     /// status bar can reflow into two rows for a frame before the next size
     /// arrives, which reads as flicker.
     const RESIZE_DEBOUNCE_MS: i64 = 80;
+
+    /// Minimum spacing (milliseconds) between the self-healing resize messages
+    /// sent when the server keeps rendering for a bigger screen than this
+    /// terminal has.
+    const OVERFLOW_RESIZE_INTERVAL_MS: i64 = 100;
 
     /// Whether incoming render frames should be dropped because the terminal
     /// size changed but has not been forwarded to the server yet. Writing a
@@ -233,6 +241,50 @@ pub const ClientSession = struct {
         if (self.pending_resize == null) return false;
         self.dropped_frame_while_resizing = true;
         return true;
+    }
+
+    /// Whether a frame rendered for `frame_cols`x`frame_rows` must not be
+    /// painted into this host terminal.
+    ///
+    /// A frame is laid out for the *shared* (min-across-clients) size, which can
+    /// still be the size from before our last resize: the server keeps
+    /// rendering with the old, bigger geometry until it has processed our
+    /// `terminal_resize`, and a streaming app (pi) has frames in flight for
+    /// that whole window. Painting one of those into a narrower terminal wraps
+    /// every full-width row, so the pane's bottom border (`────┘`) and the
+    /// status bar spill onto the row below; the chrome cache then keeps the
+    /// damaged status bar on screen until it happens to change again — a
+    /// flicker, with garbage where ` CTRL + ` and its key tiles should be.
+    ///
+    /// A geometry of 0x0 means the payload is not a frame (e.g. a forwarded
+    /// OSC 52 clipboard sequence) and is always painted. When a frame is
+    /// oversized, the size is re-asserted (rate-limited) so the server
+    /// converges even if that resize message was lost.
+    pub fn shouldDropFrame(self: *ClientSession, frame_cols: u16, frame_rows: u16) bool {
+        return self.shouldDropFrameAt(frame_cols, frame_rows, getTerminalSize());
+    }
+
+    /// `shouldDropFrame` with the host size supplied by the caller (tests).
+    pub fn shouldDropFrameAt(self: *ClientSession, frame_cols: u16, frame_rows: u16, host: TerminalSize) bool {
+        if (!frameExceedsTerminal(frame_cols, frame_rows, host.cols, host.rows)) return false;
+        self.reassertSize(host);
+        self.dropped_frame_while_resizing = true;
+        return true;
+    }
+
+    /// Tell the server our real size again, skipping the resize debounce (the
+    /// terminal did not move; the server is simply still on an older, bigger
+    /// geometry). Rate-limited so a burst of stale frames sends one message.
+    fn reassertSize(self: *ClientSession, size: TerminalSize) void {
+        const now = monotonicMs();
+        if (now - self.overflow_resize_ms < OVERFLOW_RESIZE_INTERVAL_MS) return;
+        self.overflow_resize_ms = now;
+        self.last_resize = size;
+        self.send(.{ .terminal_resize = .{ .new_size = .{
+            .cols = size.cols,
+            .rows = size.rows,
+        } } }) catch {};
+        log("Client session: re-sent terminal_resize {d}x{d} (oversized frame)", .{ size.cols, size.rows });
     }
 
     /// Record a SIGWINCH size without sending it yet. Every event pushes the
@@ -385,6 +437,17 @@ pub fn getTerminalSize() TerminalSize {
     var ws: Winsize = std.mem.zeroes(Winsize);
     _ = C.ioctl(1, TIOCGWINSZ, &ws);
     return .{ .cols = ws.ws_col, .rows = ws.ws_row };
+}
+
+/// Pure geometry rule behind `ClientSession.shouldDropFrame`: a frame must
+/// never be painted into a terminal that is narrower or shorter than it.
+///
+/// A geometry of 0x0 (or an unknown host size of 0) means "not a frame" /
+/// "unknown", which is always allowed.
+pub fn frameExceedsTerminal(frame_cols: u16, frame_rows: u16, term_cols: usize, term_rows: usize) bool {
+    if (frame_cols == 0 or frame_rows == 0) return false;
+    if (term_cols == 0 or term_rows == 0) return false;
+    return frame_cols > term_cols or frame_rows > term_rows;
 }
 
 /// Monotonic milliseconds, used for the resize debounce deadline.
@@ -882,8 +945,14 @@ pub fn runClient(allocator: std.mem.Allocator, socket_path: []const u8, session_
                     // the old one. Painting that frame would wrap the status
                     // bar into a second row until the next frame, so drop it;
                     // the resize handler repaints immediately afterwards.
-                    if (session.shouldDropRender()) {
-                        log("Client render dropped: terminal resize pending ({d} bytes)", .{r.content.len});
+                    //
+                    // The same applies once the resize has been sent but not
+                    // applied yet (`shouldDropFrame`): a frame whose geometry
+                    // is bigger than this terminal spills its bottom row —
+                    // the pane's bottom border and the status bar — into the
+                    // row below.
+                    if (session.shouldDropRender() or session.shouldDropFrame(r.cols, r.rows)) {
+                        log("Client render dropped: frame {d}x{d} ({d} bytes)", .{ r.cols, r.rows, r.content.len });
                     } else {
                         log("Client render len={d}", .{r.content.len});
                         const before = r.content.len;
@@ -1016,4 +1085,47 @@ test "zeg client session resize 防抖合并并抑制重复尺寸" {
 
     // No pending resize: frames are painted normally.
     try std.testing.expect(!session.shouldDropRender());
+}
+
+test "zeg client session 大于宿主终端的帧必须丢弃" {
+    // The frame is laid out for the shared (min-across-clients) size, which can
+    // still be the size from before our last resize. Painting such a frame into
+    // a narrower terminal wraps every full-width row: the pane's bottom border
+    // and the status bar spill onto the row below, which is the garbled
+    // ` CTRL + ` status bar seen while pi streams.
+    try std.testing.expect(!frameExceedsTerminal(180, 51, 180, 51));
+    try std.testing.expect(!frameExceedsTerminal(176, 51, 180, 51));
+    try std.testing.expect(!frameExceedsTerminal(180, 45, 180, 51));
+
+    // One column/row of stale geometry is enough to wrap the bottom border.
+    try std.testing.expect(frameExceedsTerminal(180, 51, 176, 51));
+    try std.testing.expect(frameExceedsTerminal(180, 51, 180, 50));
+    try std.testing.expect(frameExceedsTerminal(200, 60, 80, 24));
+
+    // 0x0 is not a frame (e.g. a forwarded OSC 52 clipboard sequence), and an
+    // unknown host size never rejects anything: paint both as before.
+    try std.testing.expect(!frameExceedsTerminal(0, 0, 80, 24));
+    try std.testing.expect(!frameExceedsTerminal(180, 51, 0, 0));
+}
+
+test "zeg client session 丢弃超尺寸帧时重申真实尺寸" {
+    const host = TerminalSize{ .cols = 80, .rows = 24 };
+    var session = ClientSession{ .allocator = std.testing.allocator, .fd = -1, .running = false };
+    session.last_resize = .{ .cols = 120, .rows = 40 };
+
+    // A stale, oversized frame re-asserts the host size instead of painting.
+    try std.testing.expect(session.shouldDropFrameAt(120, 40, host));
+    try std.testing.expect(session.dropped_frame_while_resizing);
+    try std.testing.expectEqual(TerminalSize{ .cols = 80, .rows = 24 }, session.last_resize.?);
+    const first_ms = session.overflow_resize_ms;
+    try std.testing.expect(first_ms != 0);
+
+    // The re-assert is rate-limited: further stale frames only drop.
+    try std.testing.expect(session.shouldDropFrameAt(120, 40, host));
+    try std.testing.expectEqual(first_ms, session.overflow_resize_ms);
+
+    // A frame that fits is painted and never touches the resize machinery.
+    try std.testing.expect(!session.shouldDropFrameAt(80, 24, host));
+    try std.testing.expect(!session.shouldDropFrameAt(78, 20, host));
+    try std.testing.expectEqual(first_ms, session.overflow_resize_ms);
 }

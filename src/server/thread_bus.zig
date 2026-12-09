@@ -214,7 +214,11 @@ pub const ServerInstruction = union(enum) {
     clear_mouse_help_text: u16,
     first_client_connected: struct { client_id: u16, is_web_client: bool },
     render: ?struct { client_id: u16, content: []const u8 },
-    render_to_all_clients: []const u8,
+    /// Broadcast bytes (a whole render frame, or a raw sequence such as an OSC
+    /// 52 clipboard write) to every attached client. `cols`/`rows` are the
+    /// geometry the frame was rendered for; the client drops a frame that is
+    /// bigger than its own terminal instead of wrapping it (see `RenderMsg`).
+    render_to_all_clients: struct { content: []const u8, cols: u16 = 0, rows: u16 = 0 },
     unblock_input_thread: struct { client_id: u16 },
     client_exit: struct { client_id: u16 },
     remove_client: u16,
@@ -331,7 +335,7 @@ pub const ServerInstruction = union(enum) {
 pub fn freeServerInstruction(allocator: std.mem.Allocator, instr: ServerInstruction) void {
     switch (instr) {
         .render => |maybe| if (maybe) |p| allocator.free(p.content),
-        .render_to_all_clients => |content| allocator.free(content),
+        .render_to_all_clients => |p| allocator.free(p.content),
         .err => |p| if (p.msg.len > 0) allocator.free(p.msg),
         .kill_session_by_name => |name| allocator.free(name),
         .detach_session => |p| allocator.free(p.client_ids),
@@ -495,7 +499,7 @@ test "zeg server thread_bus freeServerInstruction 释放未消费的 payload" {
     freeServerInstruction(a, .{ .render = .{ .client_id = 1, .content = render } });
 
     const all = try a.dupe(u8, "screen");
-    freeServerInstruction(a, .{ .render_to_all_clients = all });
+    freeServerInstruction(a, .{ .render_to_all_clients = .{ .content = all } });
 
     const line = try a.dupe(u8, "log line");
     const lines = try a.alloc([]const u8, 1);

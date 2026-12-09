@@ -287,8 +287,8 @@ const ClientFdState = struct {
         while (it.next()) |k| out.append(self.allocator, k.*) catch {};
     }
 
-    fn writeToAllClients(self: *ClientFdState, content: []const u8) void {
-        self.sendToAll(.{ .render = .{ .content = content } });
+    fn writeToAllClients(self: *ClientFdState, content: []const u8, cols: u16, rows: u16) void {
+        self.sendToAll(.{ .render = .{ .content = content, .cols = cols, .rows = rows } });
     }
 
     fn writeMsgToAllClients(self: *ClientFdState, msg: ServerToClientMsg) void {
@@ -1386,9 +1386,9 @@ pub const Server = struct {
                     self.client_fd_state.sendToOne(p.client_id, .{ .render = .{ .content = p.content } });
                 }
             },
-            .render_to_all_clients => |content| {
-                defer self.allocator.free(content);
-                self.client_fd_state.writeToAllClients(content);
+            .render_to_all_clients => |p| {
+                defer self.allocator.free(p.content);
+                self.client_fd_state.writeToAllClients(p.content, p.cols, p.rows);
             },
             .broadcast_mouse_mode => |active| {
                 self.client_fd_state.writeMsgToAllClients(.{

@@ -150,7 +150,13 @@ pub fn startInteractiveClient(allocator: std.mem.Allocator, socket_path: []const
 
                 switch (parsed) {
                     .render => |r| {
-                        client_session.writeStdout(r.content);
+                        // Never paint a frame that is bigger than this terminal
+                        // (see `ClientSession.shouldDropFrame`): it would wrap
+                        // the pane's bottom border and the status bar onto the
+                        // row below.
+                        if (!client_session.shouldDropFrame(r.cols, r.rows)) {
+                            client_session.writeStdout(r.content);
+                        }
                     },
                     .exit => {
                         break;
@@ -167,3 +173,9 @@ test "zeg client mod exports" {
     try std.testing.expect(true);
 }
 
+// Force test block inclusion from the client modules (Zig 0.17 requirement:
+// only files referenced from the root's comptime block contribute tests). The
+// key parser keeps its own test binary (see `build.zig`).
+comptime {
+    _ = @import("session.zig");
+}

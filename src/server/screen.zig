@@ -8252,7 +8252,7 @@ pub const ScreenThread = struct {
         // terminals only accept the ST form.
         const seq = std.fmt.allocPrint(self.allocator, "\x1b]52;{c};{s}\x1b\\", .{ selection, b64 }) catch return;
         // `render_to_all_clients` takes ownership and frees with the same allocator.
-        _ = self.bus.senders.sendToServer(.{ .render_to_all_clients = seq }) catch {
+        _ = self.bus.senders.sendToServer(.{ .render_to_all_clients = .{ .content = seq } }) catch {
             self.allocator.free(seq);
         };
     }
@@ -8888,9 +8888,10 @@ pub const ScreenThread = struct {
             // Erase everything below the shared (min-across-clients) screen.
             // The frame only redraws rows 0..rows-1, so when a smaller client
             // joins or shrinks the shared size, a larger terminal would keep
-            // the previous frame's content in the extra rows below. Each
-            // rendered row already clears to the physical EOL (\x1b[0K), so
-            // only the extra *rows* are left. Reset SGR first so the erase
+            // the previous frame's content in the extra rows below. A rendered
+            // pane row blanks only its own cells (never to the physical EOL,
+            // see `serializeRow`), so the chrome rows and everything to the
+            // right of the last pane are left too. Reset SGR first so the erase
             // uses the default background. Start the erase at the last row
             // rather than `rows + 1`: that row is redrawn right below anyway,
             // and a CUP past the bottom is clamped by most terminals but makes
@@ -8964,22 +8965,12 @@ pub const ScreenThread = struct {
                                     // remaining rows so old content (status bar
                                     // text, previous frame content) doesn't
                                     // persist as ghost artifacts in the pane.
-                                    const r = display_row + pane_y_offset + fy + 1;
-                                    const c = fx + 1;
-                                    var blank_buf: [32]u8 = undefined;
-                                    if (std.fmt.bufPrint(&blank_buf, "\x1b[{d};{d}H\x1b[0m\x1b[K", .{ r, c })) |seq| {
-                                        try output.write(seq);
-                                    } else |_| {}
+                                    try output.writeBlankRow(display_row + pane_y_offset + fy, fx, avail_cols);
                                     continue;
                                 }
                                 const grid_row = if (idx < above.items.len) &above.items[idx] else &vp.items[idx - above.items.len];
                                 if (grid_row.isBlank(avail_cols)) {
-                                    const r = display_row + pane_y_offset + fy + 1;
-                                    const c = fx + 1;
-                                    var blank_buf: [32]u8 = undefined;
-                                    if (std.fmt.bufPrint(&blank_buf, "\x1b[{d};{d}H\x1b[0m\x1b[K", .{ r, c })) |seq| {
-                                        try output.write(seq);
-                                    } else |_| {}
+                                    try output.writeBlankRow(display_row + pane_y_offset + fy, fx, avail_cols);
                                     continue;
                                 }
                                 const disp_cols = @min(grid_row.chars.items.len, avail_cols);
@@ -9005,19 +8996,19 @@ pub const ScreenThread = struct {
                                                 ch.styles.reverse = AnsiCode{ .on = {} };
                                             }
                                         }
-                                        try output.writeRow(modified, display_row + pane_y_offset + fy, fx);
+                                        try output.writeRow(modified, display_row + pane_y_offset + fy, fx, avail_cols);
                                         self.allocator.free(modified);
                                         continue;
                                     }
                                 }
                                 if (try self.highlightSearchRow(chars_slice, tp, idx)) |h_chars| {
-                                    try output.writeRow(h_chars, display_row + pane_y_offset + fy, fx);
+                                    try output.writeRow(h_chars, display_row + pane_y_offset + fy, fx, avail_cols);
                                     self.allocator.free(h_chars);
                                 } else if (try linkStyledRow(self.allocator, tp.id, idx, chars_slice, hovered_link)) |l_chars| {
-                                    try output.writeRow(l_chars, display_row + pane_y_offset + fy, fx);
+                                    try output.writeRow(l_chars, display_row + pane_y_offset + fy, fx, avail_cols);
                                     self.allocator.free(l_chars);
                                 } else {
-                                    try output.writeRow(chars_slice, display_row + pane_y_offset + fy, fx);
+                                    try output.writeRow(chars_slice, display_row + pane_y_offset + fy, fx, avail_cols);
                                 }
                             }
                         },
@@ -9033,7 +9024,7 @@ pub const ScreenThread = struct {
                                         chars[j] = .{ .character = @intCast(cache[i + j]), .width = 1 };
                                     }
                                     if (n > 0) {
-                                        try output.writeRow(chars[0..n], row_off + pane_y_offset + fy, fx);
+                                        try output.writeRow(chars[0..n], row_off + pane_y_offset + fy, fx, avail_cols);
                                     }
                                     i += n;
                                 }
@@ -9109,22 +9100,12 @@ pub const ScreenThread = struct {
                         while (display_row < avail_rows) : (display_row += 1) {
                             const idx = start_at + display_row;
                             if (idx >= total_rows) {
-                                const r = rect.y + display_row + pane_y_offset + fy + 1;
-                                const c = rect.x + fx + 1;
-                                var blank_buf: [32]u8 = undefined;
-                                if (std.fmt.bufPrint(&blank_buf, "\x1b[{d};{d}H\x1b[0m\x1b[K", .{ r, c })) |seq| {
-                                    try output.write(seq);
-                                } else |_| {}
+                                try output.writeBlankRow(rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                                 continue;
                             }
                             const grid_row = if (idx < above.items.len) &above.items[idx] else &vp.items[idx - above.items.len];
                             if (grid_row.isBlank(avail_cols)) {
-                                const r = rect.y + display_row + pane_y_offset + fy + 1;
-                                const c = rect.x + fx + 1;
-                                var blank_buf: [32]u8 = undefined;
-                                if (std.fmt.bufPrint(&blank_buf, "\x1b[{d};{d}H\x1b[0m\x1b[K", .{ r, c })) |seq| {
-                                    try output.write(seq);
-                                } else |_| {}
+                                try output.writeBlankRow(rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                                 continue;
                             }
                             const disp_cols = @min(grid_row.chars.items.len, avail_cols);
@@ -9150,19 +9131,19 @@ pub const ScreenThread = struct {
                                             ch.styles.reverse = AnsiCode{ .on = {} };
                                         }
                                     }
-                                    try output.writeRow(modified, rect.y + display_row + pane_y_offset + fy, rect.x + fx);
+                                    try output.writeRow(modified, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                                     self.allocator.free(modified);
                                     continue;
                                 }
                             }
                             if (try self.highlightSearchRow(chars_slice, tp, idx)) |h_chars| {
-                                try output.writeRow(h_chars, rect.y + display_row + pane_y_offset + fy, rect.x + fx);
+                                try output.writeRow(h_chars, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                                 self.allocator.free(h_chars);
                             } else if (try linkStyledRow(self.allocator, tp.id, idx, chars_slice, hovered_link)) |l_chars| {
-                                try output.writeRow(l_chars, rect.y + display_row + pane_y_offset + fy, rect.x + fx);
+                                try output.writeRow(l_chars, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                                 self.allocator.free(l_chars);
                             } else {
-                                try output.writeRow(chars_slice, rect.y + display_row + pane_y_offset + fy, rect.x + fx);
+                                try output.writeRow(chars_slice, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                             }
                         }
                     },
@@ -9178,7 +9159,7 @@ pub const ScreenThread = struct {
                                     chars[j] = .{ .character = @intCast(cache[i + j]), .width = 1 };
                                 }
                                 if (n > 0) {
-                                    try output.writeRow(chars[0..n], rect.y + row_off + pane_y_offset + fy, rect.x + fx);
+                                    try output.writeRow(chars[0..n], rect.y + row_off + pane_y_offset + fy, rect.x + fx, avail_cols);
                                 }
                                 i += n;
                             }
@@ -9654,9 +9635,19 @@ pub const ScreenThread = struct {
         if (output.buffer.items.len > 0) {
             // Only build an owned copy when somebody will receive it; without a
             // server sender the payload would be allocated and never freed.
+            //
+            // The frame's geometry travels with it: a client whose terminal is
+            // smaller (the window shrank a moment ago, or the shared size still
+            // reflects the old size) must drop it instead of painting it — a
+            // full-width row wraps in a narrower terminal, spilling the pane's
+            // bottom border and the status bar into the row below.
             if (self.bus.senders.to_server) |sender| {
                 const content = try self.allocator.dupe(u8, output.buffer.items);
-                sender.send(.{ .render_to_all_clients = content }) catch {
+                sender.send(.{ .render_to_all_clients = .{
+                    .content = content,
+                    .cols = @intCast(@min(cols, std.math.maxInt(u16))),
+                    .rows = @intCast(@min(rows, std.math.maxInt(u16))),
+                } }) catch {
                     self.allocator.free(content);
                 };
             }
@@ -11426,7 +11417,7 @@ fn lastCursorCup(bytes: []const u8) ?CursorCup {
 fn renderOnceCapture(st: *ScreenThread, server_ch: anytype) ![]const u8 {
     try st.renderToBus();
     switch (server_ch.receive() orelse return error.TestUnexpectedResult) {
-        .render_to_all_clients => |content| return content,
+        .render_to_all_clients => |p| return p.content,
         else => return error.TestUnexpectedResult,
     }
 }
@@ -11711,9 +11702,9 @@ test "zeg server screen web 客户端 resize 总是请求整屏重绘" {
         fn clearedByResize(ch: anytype) !bool {
             const msg = ch.receive() orelse return error.TestUnexpectedResult;
             return switch (msg) {
-                .render_to_all_clients => |content| blk: {
-                    defer std.testing.allocator.free(content);
-                    break :blk std.mem.indexOf(u8, content, "\x1b[2J") != null;
+                .render_to_all_clients => |p| blk: {
+                    defer std.testing.allocator.free(p.content);
+                    break :blk std.mem.indexOf(u8, p.content, "\x1b[2J") != null;
                 },
                 else => error.TestUnexpectedResult,
             };
@@ -11971,12 +11962,144 @@ fn renderFresh(st: *ScreenThread, server_ch: anytype) ![]const u8 {
     while (server_ch.receive()) |msg| {
         if (msg == .broadcast_mouse_mode) break;
         switch (msg) {
-            .render_to_all_clients => |content| {
+            .render_to_all_clients => |p| {
                 if (last) |prev| std.testing.allocator.free(prev);
-                last = content;
+                last = p.content;
             },
             else => tbus.freeServerInstruction(std.testing.allocator, msg),
         }
     }
     return last orelse error.TestUnexpectedResult;
+}
+
+test "zeg server screen 广播帧携带渲染尺寸" {
+    // The client needs the geometry the frame was laid out for: a frame that is
+    // bigger than the host terminal must be dropped instead of painted (it
+    // would wrap the pane's bottom border and the status bar onto the row
+    // below, see `ClientSession.shouldDropFrame`).
+    const tbus = @import("thread_bus.zig");
+    const ServerInstruction = tbus.ServerInstruction;
+    var screen_ch = tbus.Channel(ScreenInstruction).init(std.testing.allocator);
+    defer screen_ch.deinit();
+    var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
+    defer server_ch.deinit();
+    const senders = tbus.ThreadSenders{
+        .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
+    };
+    var st = ScreenThread.init(std.testing.allocator, Bus(ScreenInstruction).init(&screen_ch, senders), "frame-geometry");
+    defer st.deinit();
+
+    try st.tab_manager.newTabWithPane(80, 22, "");
+    const tab = st.tab_manager.activeTab().?;
+    tab.getPane(tab.active_pane_id.?).?.processBytes("pi> thinking\r\n");
+
+    try st.renderToBus();
+    try server_ch.send(.{ .broadcast_mouse_mode = true });
+
+    var cols: usize = 0;
+    var rows: usize = 0;
+    var frames: usize = 0;
+    while (server_ch.receive()) |msg| {
+        if (msg == .broadcast_mouse_mode) break;
+        switch (msg) {
+            .render_to_all_clients => |p| {
+                defer std.testing.allocator.free(p.content);
+                cols = p.cols;
+                rows = p.rows;
+                frames += 1;
+            },
+            else => tbus.freeServerInstruction(std.testing.allocator, msg),
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), frames);
+    try std.testing.expectEqual(@as(usize, 80), cols);
+    try std.testing.expectEqual(@as(usize, 24), rows);
+}
+
+test "zeg server screen 分屏时左窗格不擦到行尾" {
+    const tbus = @import("thread_bus.zig");
+    const ServerInstruction = tbus.ServerInstruction;
+    var screen_ch = tbus.Channel(ScreenInstruction).init(std.testing.allocator);
+    defer screen_ch.deinit();
+    var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
+    defer server_ch.deinit();
+    const senders = tbus.ThreadSenders{
+        .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
+    };
+    var st = ScreenThread.init(std.testing.allocator, Bus(ScreenInstruction).init(&screen_ch, senders), "no-eol-erase");
+    defer st.deinit();
+    st.cols = 80;
+    st.rows = 24;
+    try st.tab_manager.newTabWithPane(80, 24 - CHROME_HEIGHT, "");
+    const tab = st.tab_manager.activeTab().?;
+    const left_id = tab.getActivePane().?.id;
+    const right_id = st.tab_manager.allocatePaneId();
+    const right = try std.testing.allocator.create(TerminalPane);
+    right.* = try TerminalPane.init(std.testing.allocator, right_id, 40, 24 - CHROME_HEIGHT);
+    try tab.newPane(right, .right);
+    tab.resize(80, 24 - CHROME_HEIGHT);
+    // Both panes hold text, so every content row is serialized.
+    tab.getPane(left_id).?.processBytes("left pane streaming output\r\n");
+    tab.getPane(right_id).?.processBytes("right pane streaming output\r\n");
+
+    const frame = try renderFresh(&st, &server_ch);
+    defer std.testing.allocator.free(frame);
+
+    // Erase-in-line may only start at the terminal's last column: that is the
+    // rightmost pane, whose content (and own right border) ends at the screen
+    // edge. Anywhere else it would wipe this pane's right border plus the whole
+    // neighbouring pane row, which is then repainted in the same frame — the
+    // flicker seen on terminals that do not buffer a frame (no DECSET 2026)
+    // while a full-screen app streams.
+    var inside_erase: usize = 0;
+    var edge_erase: usize = 0;
+    var row: usize = 0;
+    var col: usize = 0;
+    var i: usize = 0;
+    while (i < frame.len) {
+        if (frame[i] == 0x1b and i + 1 < frame.len and frame[i + 1] == '[') {
+            var j = i + 2;
+            while (j < frame.len and (frame[j] >= '0' and frame[j] <= '9' or frame[j] == ';' or frame[j] == '?')) : (j += 1) {}
+            if (j >= frame.len) break;
+            const final = frame[j];
+            const body = frame[i + 2 .. j];
+            if (final == 'H' or final == 'f' or final == 'G') {
+                var nums = std.mem.splitScalar(u8, body, ';');
+                const first = std.fmt.parseInt(usize, nums.first(), 10) catch 1;
+                const second = if (nums.next()) |s| std.fmt.parseInt(usize, s, 10) catch 1 else 1;
+                if (final == 'G') {
+                    col = (if (first == 0) 1 else first) - 1;
+                } else {
+                    row = (if (first == 0) 1 else first) - 1;
+                    col = (if (second == 0) 1 else second) - 1;
+                }
+            } else if (final == 'K') {
+                // The two chrome rows (tab bar, status bar) own the full terminal
+                // width and clear it before repainting; only the pane rows have to
+                // stay inside their own columns.
+                const is_chrome_row = row == 0 or row == st.rows - 1;
+                if (col + 1 >= st.cols) {
+                    edge_erase += 1;
+                } else if (!is_chrome_row) {
+                    inside_erase += 1;
+                }
+                col = st.cols - 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        if (frame[i] == '\r') {
+            col = 0;
+        } else if (frame[i] == '\n') {
+            row = @min(row + 1, st.rows - 1);
+        } else if (frame[i] >= 0x20 and frame[i] != 0x7f) {
+            // Printable byte (UTF-8 continuation bytes count as part of the
+            // preceding character and do not move the cursor).
+            if (frame[i] & 0xC0 != 0x80 and col + 1 < st.cols) col += 1;
+        }
+        i += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), inside_erase);
+    // Only the chrome rows still clear their whole line (they own it).
+    try std.testing.expect(edge_erase > 0);
 }

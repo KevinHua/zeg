@@ -124,7 +124,17 @@ fn writeCharacterCodepoint(buf: *std.ArrayList(u8), allocator: std.mem.Allocator
 /// Serialize a row as: cursor position + character cells with delta-encoded
 /// SGR styles. Only emits style changes when adjacent characters differ,
 /// avoiding the per-character full reset that zeg avoids.
-pub fn serializeRow(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, chars: []const TerminalCharacter, row: usize, col_start: usize) !void {
+///
+/// `row_cols` is the number of display cells the row owns (the pane's content
+/// width). Everything after the characters is blanked with spaces up to that
+/// width and never further: a tiled pane shares its terminal rows with the
+/// panes to its right, so erasing to the end of the *line* (`\x1b[0K`) would
+/// wipe this pane's own right border and every cell of its neighbour, which
+/// then has to be repainted later in the same frame. A terminal that does not
+/// buffer a frame (i.e. ignores DECSET 2026) shows that erase/repaint cycle as
+/// a flicker of the border(s) between panes — very visible while a full-screen
+/// app (`pi`) streams dozens of frames per second.
+pub fn serializeRow(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, chars: []const TerminalCharacter, row: usize, col_start: usize, row_cols: usize) !void {
     const r1 = row + 1;
     const c1 = col_start + 1;
     const pos = try std.fmt.allocPrint(allocator, "\x1b[{d};{d}H", .{ r1, c1 });
@@ -132,6 +142,7 @@ pub fn serializeRow(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, chars
     try buf.appendSlice(allocator, pos);
 
     var prev_styles: ?CharacterStyles = null;
+    var cells: usize = 0;
     for (chars) |*c| {
         if (c.width == 0) continue;
 
@@ -146,14 +157,41 @@ pub fn serializeRow(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, chars
             '\t' => try buf.appendSlice(allocator, "\t"),
             else => try writeCodepoint(buf, allocator, c.character),
         }
+        cells += c.width;
     }
 
-    // Clear remainder of line so ghost characters from a previous render
-    // on the same terminal row (e.g., after terminal resize) don't persist.
-    // Reset SGR first: erase-to-end-of-line paints the erased area with the
-    // *current* background, so an active background (e.g. pi's input line)
-    // would otherwise bleed onto the rest of the row and following rows.
-    try buf.appendSlice(allocator, "\x1b[0m\x1b[0K");
+    // Clear the remainder of the row so ghost characters from a previous render
+    // on the same terminal row (e.g. after a resize) do not persist.
+    try appendRowClear(buf, allocator, row_cols -| cells);
+}
+
+/// Blank `count` cells from the cursor without moving it.
+///
+/// `ECH` (`CSI n X`) is used instead of spaces for a reason: spaces move the
+/// host cursor, and a frame repaints every row of every pane, so the visible
+/// cursor would be dragged to the right edge of each row and back to the caret
+/// once per frame — a cursor that jumps and flickers on every keystroke, click
+/// or streamed chunk. `ECH` leaves the cursor where the text ended (it is also
+/// what `erase-to-end-of-line` did before, without touching the neighbour
+/// pane). Reset SGR first: the erased cells keep the *current* background, so
+/// an active background (pi's input line, a selection) would otherwise bleed
+/// into the rest of the row.
+fn appendRowClear(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, count: usize) !void {
+    try buf.appendSlice(allocator, "\x1b[0m");
+    if (count == 0) return;
+    const seq = try std.fmt.allocPrint(allocator, "\x1b[{d}X", .{count});
+    defer allocator.free(seq);
+    try buf.appendSlice(allocator, seq);
+}
+
+/// Position at `row`/`col_start` and blank exactly `row_cols` cells (a row with
+/// no content to draw). Same reasoning as `serializeRow`: never erase past the
+/// pane's own columns.
+pub fn blankRow(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, row: usize, col_start: usize, row_cols: usize) !void {
+    const pos = try std.fmt.allocPrint(allocator, "\x1b[{d};{d}H", .{ row + 1, col_start + 1 });
+    defer allocator.free(pos);
+    try buf.appendSlice(allocator, pos);
+    try appendRowClear(buf, allocator, row_cols);
 }
 
 /// Full screen clear (reset cursor to home).
@@ -192,8 +230,12 @@ pub const Output = struct {
         try self.buffer.appendSlice(self.allocator, bytes);
     }
 
-    pub fn writeRow(self: *Output, chars: []const TerminalCharacter, row: usize, col_start: usize) !void {
-        try serializeRow(&self.buffer, self.allocator, chars, row, col_start);
+    pub fn writeRow(self: *Output, chars: []const TerminalCharacter, row: usize, col_start: usize, row_cols: usize) !void {
+        try serializeRow(&self.buffer, self.allocator, chars, row, col_start, row_cols);
+    }
+
+    pub fn writeBlankRow(self: *Output, row: usize, col_start: usize, row_cols: usize) !void {
+        try blankRow(&self.buffer, self.allocator, row, col_start, row_cols);
     }
 
     pub fn writeClearScreen(self: *Output) !void {
@@ -223,11 +265,45 @@ test "zeg server output VTE row serialization" {
     };
     var out = Output.init(std.testing.allocator);
     defer out.deinit();
-    try out.writeRow(&chars, 0, 0);
+    try out.writeRow(&chars, 0, 0, 10);
     try std.testing.expect(out.buffer.items.len > 0);
-    // The erase-to-end-of-line must be preceded by an SGR reset so the current
-    // (possibly non-default) background does not bleed into the erased area.
-    try std.testing.expect(std.mem.indexOf(u8, out.buffer.items, "\x1b[0m\x1b[0K") != null);
+    // The blanking of the rest of the row must be preceded by an SGR reset so
+    // the current (possibly non-default) background does not bleed into it, and
+    // it must stop at the row's own columns (no erase-to-end-of-line).
+    try std.testing.expect(std.mem.indexOf(u8, out.buffer.items, "\x1b[0m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffer.items, "\x1b[K") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffer.items, "\x1b[8X") != null);
+}
+
+test "zeg server output 行尾只补空格不擦到 EOL" {
+    // A pane with another pane to its right must clear only its own cells:
+    // `\x1b[0K` would wipe its right border and the whole neighbour row, and
+    // repainting both is visible as a flicker on terminals that do not buffer a
+    // frame (no DECSET 2026) while a full-screen app streams.
+    var chars = [_]TerminalCharacter{
+        .{ .character = 'a', .styles = .{} },
+        .{ .character = 'b', .styles = .{} },
+    };
+    var out = Output.init(std.testing.allocator);
+    defer out.deinit();
+    try out.writeRow(&chars, 0, 0, 10);
+    const bytes = out.buffer.items;
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x1b[K") == null);
+    // ECH blanks the 8 remaining cells and leaves the cursor on the cell after
+    // the text (spaces would drag the visible cursor to the pane's right edge).
+    try std.testing.expect(std.mem.endsWith(u8, bytes, "\x1b[0m\x1b[8X"));
+
+    // A row that still fills the pane emits no padding at all.
+    var out2 = Output.init(std.testing.allocator);
+    defer out2.deinit();
+    try out2.writeRow(&chars, 0, 0, 2);
+    try std.testing.expect(std.mem.endsWith(u8, out2.buffer.items, "\x1b[0m"));
+
+    // Blank rows follow the same rule: exactly the pane's cells, no `\x1b[K`.
+    var out3 = Output.init(std.testing.allocator);
+    defer out3.deinit();
+    try out3.writeBlankRow(2, 1, 4);
+    try std.testing.expectEqualStrings("\x1b[3;2H\x1b[0m\x1b[4X", out3.buffer.items);
 }
 
 test "zeg server output VTE style serialization" {
@@ -251,7 +327,7 @@ test "zeg server output VTE colored row" {
     };
     var out = Output.init(std.testing.allocator);
     defer out.deinit();
-    try out.writeRow(&chars, 3, 5);
+    try out.writeRow(&chars, 3, 5, 10);
     try std.testing.expect(out.buffer.items.len > 0);
     try std.testing.expect(std.mem.indexOf(u8, out.buffer.items, "4;6") != null);
 }

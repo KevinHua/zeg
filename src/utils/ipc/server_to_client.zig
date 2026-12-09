@@ -14,6 +14,17 @@ const PaneId = common.PaneId;
 
 pub const RenderMsg = struct {
     content: []const u8,
+    /// Screen geometry the bytes were rendered for (0 = not a frame, e.g. a
+    /// forwarded OSC 52 clipboard sequence).
+    ///
+    /// A frame is always laid out for the *shared* (min-across-clients) size,
+    /// which can briefly be larger than a host terminal: right after a resize
+    /// the server keeps rendering for the old, bigger size until it processes
+    /// the client's `terminal_resize`. A client must not paint a frame that is
+    /// bigger than its own terminal — every full-width row then wraps, and the
+    /// pane's bottom border and the status bar spill into the next row.
+    cols: u16 = 0,
+    rows: u16 = 0,
 };
 
 pub const UnblockInputThreadMsg = struct {};
@@ -198,4 +209,24 @@ test "zeg utils ipc server_to_client PaneRenderUpdateMsg 构造" {
 test "zeg utils ipc server_to_client OpenUrlMsg 构造" {
     const msg = ServerToClientMsg{ .open_url = .{ .url = "https://example.com" } };
     try std.testing.expectEqualStrings("https://example.com", msg.open_url.url);
+}
+
+test "zeg utils ipc server_to_client RenderMsg 默认无几何信息" {
+    // A payload that is not a frame (a forwarded OSC 52 clipboard sequence, for
+    // example) must stay paintable: 0x0 means "no geometry", not a 0x0 frame,
+    // so the client's `shouldDropFrame` lets it through.
+    const raw = RenderMsg{ .content = "\x1b]52;c;SGVsbG8=\x1b\\" };
+    try std.testing.expectEqual(@as(u16, 0), raw.cols);
+    try std.testing.expectEqual(@as(u16, 0), raw.rows);
+
+    // Frames carry the geometry they were rendered for, and it survives the
+    // JSON framing the client parses.
+    const frame = RenderMsg{ .content = "\x1b[Hx", .cols = 180, .rows = 51 };
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, frame, .{});
+    defer std.testing.allocator.free(json);
+    const parsed = try std.json.parseFromSlice(RenderMsg, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u16, 180), parsed.value.cols);
+    try std.testing.expectEqual(@as(u16, 51), parsed.value.rows);
+    try std.testing.expectEqualStrings("\x1b[Hx", parsed.value.content);
 }

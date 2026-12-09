@@ -70,7 +70,9 @@ zeg is under active development and usable for daily work:
 
 ## Requirements
 
-- **Zig 0.17.0** or newer (`minimum_zig_version` in `build.zig.zon`)
+- **Zig 0.17.0** or newer (`minimum_zig_version` in `build.zig.zon`);
+  0.17.0 and 0.17.1 are both supported — pick one with `make build ZIG=zig-0.17.1`
+  (or put that compiler first on `PATH` and run plain `zig build`)
 - macOS (arm64/x86_64) or Linux (glibc or musl; the default Linux package is
   the static musl build, which runs on both, with `-gnu` published for hosts
   that prefer the distribution libc)
@@ -93,6 +95,8 @@ zig build                       # Debug build  -> zig-out/bin/zeg
 zig build -Doptimize=ReleaseSmall
 zig build test                  # unit tests
 zig build install --prefix ~/.local   # install into ~/.local/bin
+
+make build ZIG=zig-0.17.1       # same flows with Zig 0.17.1 (`ZIG=` takes a name or a path)
 ```
 
 Already cloned without `--recurse-submodules`? `make lib-pull` is the fix: it

@@ -83,6 +83,9 @@ help:
 	@echo "Dist targets:"
 	@for t in $(DIST_TARGETS); do printf "  dist/%-30s (%s)\n" "$$t/.done" "$$t"; done
 	@echo "  dist                   all of the above"
+	@echo ""
+	@echo "Zig versions: 0.17.0 (default \`zig\`) and 0.17.1 are both supported."
+	@echo "Pick the compiler on the command line, e.g. make build ZIG=zig-0.17.1"
 
 ## clean       — Remove all build artifacts
 clean:

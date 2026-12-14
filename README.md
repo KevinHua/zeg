@@ -4,7 +4,7 @@ A terminal multiplexer written in [Zig](https://ziglang.org/), inspired by
 [Zellij](https://zellij.dev/), with a similar layout and operating habits —
 sessions, tabs, tiled and floating panes, KDL configuration and mode-based key
 bindings — but a much smaller dependency footprint and a single self-contained
-binary.
+binary. See the [zeg homepage](https://zeg.joey.net.cn/) for more.
 
 ```
 zeg 0.1.0 — A tiny terminal multiplexer, made with Zig and built for ease.
@@ -137,7 +137,7 @@ templates, installers and release scripts; see
 [`packaging/README.md`](packaging/README.md).
 
 Installed builds update themselves from the release feed (see
-[`docs/update.md`](docs/update.md); `zeg upgrade` is an alias):
+[Updating](https://zeg.joey.net.cn/docs/update); `zeg upgrade` is an alias):
 
 ```sh
 zeg update --check     # current vs latest, changes nothing
@@ -222,7 +222,7 @@ Common mode commands:
 
 `zeg setup --dump-config` prints the default config (including the built-in
 global bindings) and every supported option; the full key reference is in
-[`docs/keyboard-shortcuts.md`](docs/keyboard-shortcuts.md).
+[Keyboard shortcuts](https://zeg.joey.net.cn/docs/keyboard-shortcuts).
 
 ## Configuration
 
@@ -344,11 +344,11 @@ customized — run `zeg help web` for all options.
 - `zeg --help`, `zeg help <COMMAND>` — CLI reference (section titles and
   option/parameter names are colorized on capable terminals; `NO_COLOR` or
   `ZEG_NO_COLOR` disables it)
-- [`docs/keyboard-shortcuts.md`](docs/keyboard-shortcuts.md)
-- [`docs/layouts.md`](docs/layouts.md)
-- [`docs/zeg-web.md`](docs/zeg-web.md)
-- [`docs/automation-actions.md`](docs/automation-actions.md)
-- [`docs/links.md`](docs/links.md)
+- [Keyboard shortcuts](https://zeg.joey.net.cn/docs/keyboard-shortcuts)
+- [Layouts](https://zeg.joey.net.cn/docs/layouts)
+- [Web terminal](https://zeg.joey.net.cn/docs/web-terminal)
+- [Automation](https://zeg.joey.net.cn/docs/automation)
+- [Links](https://zeg.joey.net.cn/docs/links)
 
 ## License
 

@@ -99,6 +99,9 @@ const ClientConn = struct {
     fd: i32,
     mutex: FdMutex = .{},
     queue: std.ArrayList([]u8) = .empty,
+    /// Index of the next frame to write; kept so dequeue is O(1) instead of
+    /// `orderedRemove(0)` on a large backpressured queue.
+    queue_head: usize = 0,
     closed: bool = false,
     thread: std.Thread,
 };
@@ -137,7 +140,10 @@ const ClientFdState = struct {
         conn.closed = true;
         conn.mutex.unlock();
         conn.thread.join();
-        for (conn.queue.items) |m| allocator.free(m);
+        // Frames before `queue_head` were already written and freed by the
+        // writer thread; only the still-pending tail is owned here.
+        var i = conn.queue_head;
+        while (i < conn.queue.items.len) : (i += 1) allocator.free(conn.queue.items[i]);
         conn.queue.deinit(allocator);
         allocator.destroy(conn);
     }
@@ -151,15 +157,29 @@ const ClientFdState = struct {
         };
         while (true) {
             conn.mutex.lock();
-            if (conn.queue.items.len == 0) {
+            if (conn.queue_head >= conn.queue.items.len) {
                 const closed = conn.closed;
+                if (conn.queue.items.len > 0) {
+                    conn.queue.clearRetainingCapacity();
+                    conn.queue_head = 0;
+                }
                 conn.mutex.unlock();
                 if (closed) break;
                 // Idle poll: this thread only ever waits for its own client.
                 _ = Sleep.usleep(1000);
                 continue;
             }
-            const msg = conn.queue.orderedRemove(0);
+            const msg = conn.queue.items[conn.queue_head];
+            conn.queue_head += 1;
+            if (conn.queue_head == conn.queue.items.len) {
+                conn.queue.clearRetainingCapacity();
+                conn.queue_head = 0;
+            } else if (conn.queue_head >= 64 and conn.queue_head * 2 >= conn.queue.items.len) {
+                const remaining = conn.queue.items.len - conn.queue_head;
+                std.mem.copyForwards([]u8, conn.queue.items[0..remaining], conn.queue.items[conn.queue_head..]);
+                conn.queue.shrinkRetainingCapacity(remaining);
+                conn.queue_head = 0;
+            }
             conn.mutex.unlock();
             // Blocking write: only this client's writer thread waits here.
             var written: usize = 0;
@@ -233,7 +253,7 @@ const ClientFdState = struct {
             self.allocator.free(framed);
             return;
         }
-        if (conn.queue.items.len >= max_queued) {
+        if (conn.queue.items.len - conn.queue_head >= max_queued) {
             self.allocator.free(framed);
             // Too slow to keep up — disconnect it. The route thread observes
             // EOF and cleans up.

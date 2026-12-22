@@ -460,6 +460,60 @@ pub const StatusBar = struct {
     /// result and uses it to turn status-bar clicks into key chords.
     menu_layout: ?*MenuLayout = null,
 
+    fn hashBool(h: *std.hash.Wyhash, v: bool) void {
+        h.update(&[_]u8{@intFromBool(v)});
+    }
+
+    fn hashSlice(h: *std.hash.Wyhash, v: []const u8) void {
+        h.update(std.mem.asBytes(&v.len));
+        h.update(v);
+    }
+
+    fn hashOptSlice(h: *std.hash.Wyhash, v: ?[]const u8) void {
+        if (v) |s| {
+            hashBool(h, true);
+            hashSlice(h, s);
+        } else {
+            hashBool(h, false);
+        }
+    }
+
+    /// Cheap fingerprint of everything that affects the rendered bar. The
+    /// screen uses it to skip re-rendering (and re-allocating) an unchanged
+    /// status bar on every frame of a streaming full-screen app.
+    pub fn stateHash(self: *const StatusBar, cols: usize) u64 {
+        var h = std.hash.Wyhash.init(0);
+        hashSlice(&h, self.mode);
+        hashSlice(&h, self.tab_name);
+        hashSlice(&h, self.session_name);
+        hashSlice(&h, self.superkey);
+        hashBool(&h, self.sticky_ctrl);
+        hashBool(&h, self.sticky_alt);
+        hashBool(&h, self.sticky_shift);
+        hashBool(&h, self.sticky_modifiers_available);
+        hashBool(&h, self.main_expanded);
+        hashBool(&h, self.alt_expanded);
+        hashSlice(&h, self.rename_input);
+        hashBool(&h, self.export_input);
+        hashSlice(&h, self.search_buffer);
+        hashBool(&h, self.has_floating_panes);
+        if (self.active_theme) |t| {
+            hashBool(&h, true);
+            h.update(std.mem.asBytes(&t));
+        } else {
+            hashBool(&h, false);
+        }
+        hashOptSlice(&h, self.copy_hint);
+        hashOptSlice(&h, self.status_hint);
+        hashBool(&h, self.mouse_mode_active);
+        hashBool(&h, self.frames_active);
+        hashBool(&h, self.tab_synced);
+        hashBool(&h, self.copy_selecting);
+        hashBool(&h, self.flash_title);
+        h.update(std.mem.asBytes(&cols));
+        return h.final();
+    }
+
     /// Publish a completed menu layout to the optional sink.
     fn commitMenuLayout(self: *const StatusBar, layout: *const MenuLayout) void {
         if (self.menu_layout) |out| {

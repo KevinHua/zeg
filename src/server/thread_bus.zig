@@ -1,6 +1,6 @@
 /// Thread bus — message passing between server threads.
 ///
-/// Wraps zchan channels to provide typed inter-thread communication
+/// Owns a FIFO message queue used between server threads.
 /// with sender/receiver patterns.
 ///
 /// ## Payload ownership contract
@@ -25,7 +25,7 @@
 /// - Messages still queued at shutdown are owned by the channel: `Server.deinit`
 ///   drains the server channel through `freeServerInstruction`.
 const std = @import("std");
-const zchan = @import("zchan");
+const builtin = @import("builtin");
 const screen = @import("screen.zig");
 const pty = @import("pty.zig");
 const plugins = @import("plugins/mod.zig");
@@ -47,44 +47,171 @@ pub const Direction = enum(u8) {
 };
 
 // ---------------------------------------------------------------------------
-// Channel — wrapper around zchan.Channel
+// Channel — typed FIFO queue with blocking receive
 // ---------------------------------------------------------------------------
 
+const use_pthreads = builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.link_libc;
+
+const Mutex = if (use_pthreads) struct {
+    impl: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+
+    fn lock(self: *Mutex) void {
+        const rc = std.c.pthread_mutex_lock(&self.impl);
+        if (rc != .SUCCESS) std.debug.panic("pthread_mutex_lock failed: {d}", .{@intFromEnum(rc)});
+    }
+
+    fn unlock(self: *Mutex) void {
+        const rc = std.c.pthread_mutex_unlock(&self.impl);
+        if (rc != .SUCCESS) std.debug.panic("pthread_mutex_unlock failed: {d}", .{@intFromEnum(rc)});
+    }
+
+    fn deinit(self: *Mutex) void {
+        const rc = std.c.pthread_mutex_destroy(&self.impl);
+        if (rc != .SUCCESS) std.debug.panic("pthread_mutex_destroy failed: {d}", .{@intFromEnum(rc)});
+    }
+} else struct {
+    state: std.atomic.Value(u32) = .init(0),
+
+    fn lock(self: *Mutex) void {
+        while (self.state.swap(1, .acquire) != 0) {
+            while (self.state.load(.monotonic) != 0) std.Thread.yield() catch {};
+        }
+    }
+
+    fn unlock(self: *Mutex) void {
+        self.state.store(0, .release);
+    }
+
+    fn deinit(self: *Mutex) void {
+        _ = self;
+    }
+};
+
+const Condition = if (use_pthreads) struct {
+    impl: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+
+    fn wait(self: *Condition, mutex: *Mutex) void {
+        const rc = std.c.pthread_cond_wait(&self.impl, &mutex.impl);
+        if (rc != .SUCCESS) std.debug.panic("pthread_cond_wait failed: {d}", .{@intFromEnum(rc)});
+    }
+
+    fn signal(self: *Condition) void {
+        const rc = std.c.pthread_cond_signal(&self.impl);
+        if (rc != .SUCCESS) std.debug.panic("pthread_cond_signal failed: {d}", .{@intFromEnum(rc)});
+    }
+
+    fn broadcast(self: *Condition) void {
+        const rc = std.c.pthread_cond_broadcast(&self.impl);
+        if (rc != .SUCCESS) std.debug.panic("pthread_cond_broadcast failed: {d}", .{@intFromEnum(rc)});
+    }
+
+    fn deinit(self: *Condition) void {
+        const rc = std.c.pthread_cond_destroy(&self.impl);
+        if (rc != .SUCCESS) std.debug.panic("pthread_cond_destroy failed: {d}", .{@intFromEnum(rc)});
+    }
+} else struct {
+    generation: std.atomic.Value(u32) = .init(0),
+
+    fn wait(self: *Condition, mutex: *Mutex) void {
+        const saved = self.generation.load(.monotonic);
+        mutex.unlock();
+        defer mutex.lock();
+        while (self.generation.load(.monotonic) == saved) std.Thread.yield() catch {};
+    }
+
+    fn signal(self: *Condition) void {
+        _ = self.generation.fetchAdd(1, .release);
+    }
+
+    fn broadcast(self: *Condition) void {
+        _ = self.generation.fetchAdd(1, .release);
+    }
+
+    fn deinit(self: *Condition) void {
+        _ = self;
+    }
+};
+
 /// Typed buffered channel for inter-thread message passing.
+///
+/// Uses a head index so dequeue is O(1). The old zchan implementation removed
+/// index 0 on every receive, which made a long queue (e.g. PTY output from a
+/// full-screen app like cmatrix saturating the screen thread) quadratic and
+/// eventually pinned a CPU core while the UI stopped responding.
 pub fn Channel(comptime T: type) type {
     return struct {
         const Self = @This();
 
-        inner: zchan.Channel(T),
+        mutex: Mutex = .{},
+        condition: Condition = .{},
+        queue: std.ArrayList(T) = .empty,
+        head: usize = 0,
         allocator: std.mem.Allocator,
+        closed: bool = false,
 
         /// Create a new buffered channel.
         pub fn init(allocator: std.mem.Allocator) Self {
-            return .{
-                .inner = zchan.Channel(T).init(allocator),
-                .allocator = allocator,
-            };
+            return .{ .allocator = allocator };
         }
 
         /// Free all resources held by the channel.
         pub fn deinit(self: *Self) void {
-            self.inner.deinit();
+            self.mutex.lock();
+            self.queue.deinit(self.allocator);
+            self.mutex.unlock();
+            self.mutex.deinit();
+            self.condition.deinit();
         }
 
-        /// Send an item into the channel.
+        /// Send an item into the channel (never blocks while open).
         pub fn send(self: *Self, item: T) !void {
-            try self.inner.send(item);
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.closed) return error.ChannelClosed;
+            try self.queue.append(self.allocator, item);
+            self.condition.signal();
         }
 
-        /// Receive an item from the channel (blocks until available or closed).
-        /// Returns null when the channel is closed and empty.
+        fn popLocked(self: *Self) ?T {
+            if (self.head >= self.queue.items.len) return null;
+            const item = self.queue.items[self.head];
+            self.head += 1;
+            if (self.head == self.queue.items.len) {
+                self.queue.clearRetainingCapacity();
+                self.head = 0;
+            } else if (self.head >= 64 and self.head * 2 >= self.queue.items.len) {
+                const remaining = self.queue.items.len - self.head;
+                std.mem.copyForwards(T, self.queue.items[0..remaining], self.queue.items[self.head..]);
+                self.queue.shrinkRetainingCapacity(remaining);
+                self.head = 0;
+            }
+            return item;
+        }
+
+        /// Receive an item, blocking until one is available or the channel is
+        /// closed. Returns null when closed and empty.
         pub fn receive(self: *Self) ?T {
-            return self.inner.receive();
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            while (self.head >= self.queue.items.len and !self.closed) {
+                self.condition.wait(&self.mutex);
+            }
+            return self.popLocked();
         }
 
-        /// Close the channel. Prevents further sends, wakes waiting receivers.
+        /// Pop an already-queued item without blocking.
+        pub fn tryReceive(self: *Self) ?T {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            return self.popLocked();
+        }
+
+        /// Close the channel. Prevents further sends and wakes receivers.
         pub fn close(self: *Self) void {
-            self.inner.close();
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.closed = true;
+            self.condition.broadcast();
         }
     };
 }
@@ -196,6 +323,11 @@ pub fn Bus(comptime T: type) type {
         /// returns null if channel is closed.
         pub fn recv(self: *Self) ?T {
             return self.channel.receive();
+        }
+
+        /// Try to receive without blocking.
+        pub fn tryRecv(self: *Self) ?T {
+            return self.channel.tryReceive();
         }
 
         /// Close the underlying channel.
@@ -449,6 +581,22 @@ test "zeg server thread_bus Channel 基本发送接收" {
 
     try std.testing.expectEqual(@as(u8, 42), ch.receive().?);
     try std.testing.expectEqual(@as(u8, 100), ch.receive().?);
+}
+
+test "zeg server thread_bus Channel FIFO 与 tryReceive" {
+    var ch = Channel(usize).init(std.testing.allocator);
+    defer ch.deinit();
+
+    var i: usize = 0;
+    while (i < 200) : (i += 1) try ch.send(i);
+    // Pop a few so the head-index compaction path is exercised too.
+    i = 0;
+    while (i < 70) : (i += 1) try std.testing.expectEqual(i, ch.receive().?);
+    try std.testing.expectEqual(@as(usize, 70), ch.tryReceive().?);
+    try std.testing.expectEqual(@as(usize, 71), ch.receive().?);
+    i = 72;
+    while (i < 200) : (i += 1) try std.testing.expectEqual(i, ch.receive().?);
+    try std.testing.expect(ch.tryReceive() == null);
 }
 
 test "zeg server thread_bus Channel 关闭后接收null" {

@@ -1701,6 +1701,10 @@ pub const ScreenThread = struct {
     /// Clickable spans recorded by the most recent status-bar render. Used by
     /// the mouse handler to turn bottom-line clicks into key chords.
     status_menu_layout: ui_components.MenuLayout = .{},
+    /// Fingerprint of the last status-bar inputs that were rendered. While
+    /// unchanged, the bar and its clickable layout are left untouched.
+    status_cache_hash: u64 = 0,
+    status_cache_valid: bool = false,
     /// Rate-limit counter for auto-scroll during mouse drag at pane edges.
     mouse_scroll_cooldown: u8 = 0,
     /// Throttle counter for hover re-render — decrements on each motion
@@ -1810,6 +1814,12 @@ pub const ScreenThread = struct {
     /// next render. Prevents ghost content from the previous tab from
     /// persisting between the old tab's last render and the new tab's first.
     clear_screen_on_next_render: bool = false,
+    /// True while the event loop is draining a burst of already-queued
+    /// instructions. PTY output is parsed immediately but rendered once at the
+    /// end of the burst, so a full-screen app that writes many small chunks per
+    /// frame does not trigger one full-screen repaint (and JSON frame) per read.
+    batch_mode: bool = false,
+    batch_pending_render: bool = false,
     /// Last bytes written for the two chrome rows (tab bar at row 1, status bar
     /// at the last row), plus the geometry they were rendered for.
     ///
@@ -2303,7 +2313,28 @@ pub const ScreenThread = struct {
 
         while (self.running) {
             const instr = self.bus.recv() orelse break;
+            self.batch_mode = true;
+            self.batch_pending_render = false;
             self.handle(instr) catch {};
+            // Drain the burst that is already queued before paying for a
+            // render. cmatrix/other full-screen apps deliver each frame as
+            // several 4 KB PTY reads; rendering after every read amplified one
+            // frame into many full-screen frames and let the instruction queue
+            // (and the client's outbound queue) grow without bound. The time
+            // budget also bounds work when the producer is continuously faster
+            // than the renderer.
+            const batch_start = monotonicMs();
+            var drained: usize = 0;
+            while (self.running and drained < 1024) : (drained += 1) {
+                const next = self.bus.tryRecv() orelse break;
+                self.handle(next) catch {};
+                if (monotonicMs() - batch_start >= 16) break;
+            }
+            self.batch_mode = false;
+            if (self.batch_pending_render) {
+                self.batch_pending_render = false;
+                self.renderToBus() catch {};
+            }
         }
     }
 
@@ -2384,7 +2415,11 @@ pub const ScreenThread = struct {
                 // grid updated but hold the render until the matching
                 // `? 2026 l`, otherwise clients see partial, flickering frames.
                 if (tab.position == self.tab_manager.active_tab_idx and !syncing) {
-                    self.renderToBus() catch {};
+                    if (self.batch_mode) {
+                        self.batch_pending_render = true;
+                    } else {
+                        self.renderToBus() catch {};
+                    }
                 }
             },
             .plugin_render_output => |p| {
@@ -8938,6 +8973,7 @@ pub const ScreenThread = struct {
 
     /// Render the current state and send to server.
     fn renderToBus(self: *ScreenThread) !void {
+        self.batch_pending_render = false;
         const tab = self.tab_manager.activeTab() orelse return;
         // Focus paths that only update the grids (stacked title-tab clicks,
         // tab switches after such a click, plugin requests) must not leave the
@@ -9584,15 +9620,25 @@ pub const ScreenThread = struct {
                 .alt_expanded = render_now_ms < self.status_alt_expanded_until_ms,
                 .menu_layout = &self.status_menu_layout,
             };
-            const row_start = output.buffer.items.len;
-            status_cursor_col = try status_bar.renderToOutput(&output, rows, cols);
-            // Skipping the write keeps every clickable span published (the
-            // layout was just rebuilt above) while leaving the row untouched.
-            const rendered = output.buffer.items[row_start..];
-            if (!chrome_dirty and std.mem.eql(u8, rendered, self.chrome_cache.status_bar.items)) {
-                output.buffer.shrinkRetainingCapacity(row_start);
+            const bar_hash = status_bar.stateHash(cols);
+            if (!chrome_dirty and self.status_cache_valid and self.status_cache_hash == bar_hash) {
+                // Same inputs at the same geometry: the row and the clickable
+                // layout are already published. Skip serializing the bar
+                // entirely (this is hot during full-screen app streaming).
+                status_cursor_col = status_bar.inputCursorColumn(cols);
             } else {
-                cacheRow(&self.chrome_cache.status_bar, self.allocator, rendered);
+                const row_start = output.buffer.items.len;
+                status_cursor_col = try status_bar.renderToOutput(&output, rows, cols);
+                // Skipping the write keeps every clickable span published (the
+                // layout was just rebuilt above) while leaving the row untouched.
+                const rendered = output.buffer.items[row_start..];
+                if (!chrome_dirty and std.mem.eql(u8, rendered, self.chrome_cache.status_bar.items)) {
+                    output.buffer.shrinkRetainingCapacity(row_start);
+                } else {
+                    cacheRow(&self.chrome_cache.status_bar, self.allocator, rendered);
+                }
+                self.status_cache_hash = bar_hash;
+                self.status_cache_valid = true;
             }
         }
 

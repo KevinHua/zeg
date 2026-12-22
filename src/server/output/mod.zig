@@ -137,8 +137,8 @@ fn writeCharacterCodepoint(buf: *std.ArrayList(u8), allocator: std.mem.Allocator
 pub fn serializeRow(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, chars: []const TerminalCharacter, row: usize, col_start: usize, row_cols: usize) !void {
     const r1 = row + 1;
     const c1 = col_start + 1;
-    const pos = try std.fmt.allocPrint(allocator, "\x1b[{d};{d}H", .{ r1, c1 });
-    defer allocator.free(pos);
+    var pos_buf: [64]u8 = undefined;
+    const pos = try std.fmt.bufPrint(&pos_buf, "\x1b[{d};{d}H", .{ r1, c1 });
     try buf.appendSlice(allocator, pos);
 
     var prev_styles: ?CharacterStyles = null;
@@ -179,8 +179,8 @@ pub fn serializeRow(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, chars
 fn appendRowClear(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, count: usize) !void {
     try buf.appendSlice(allocator, "\x1b[0m");
     if (count == 0) return;
-    const seq = try std.fmt.allocPrint(allocator, "\x1b[{d}X", .{count});
-    defer allocator.free(seq);
+    var seq_buf: [32]u8 = undefined;
+    const seq = try std.fmt.bufPrint(&seq_buf, "\x1b[{d}X", .{count});
     try buf.appendSlice(allocator, seq);
 }
 
@@ -188,8 +188,8 @@ fn appendRowClear(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, count: 
 /// no content to draw). Same reasoning as `serializeRow`: never erase past the
 /// pane's own columns.
 pub fn blankRow(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, row: usize, col_start: usize, row_cols: usize) !void {
-    const pos = try std.fmt.allocPrint(allocator, "\x1b[{d};{d}H", .{ row + 1, col_start + 1 });
-    defer allocator.free(pos);
+    var pos_buf: [64]u8 = undefined;
+    const pos = try std.fmt.bufPrint(&pos_buf, "\x1b[{d};{d}H", .{ row + 1, col_start + 1 });
     try buf.appendSlice(allocator, pos);
     try appendRowClear(buf, allocator, row_cols);
 }

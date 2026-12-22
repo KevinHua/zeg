@@ -3,7 +3,7 @@
 > `zeg upgrade` is an alias for `zeg update`; the two are exactly equivalent.
 > This document uses `update`.
 
-> Last updated: 2026-11-23
+> Last updated: 2026-12-22
 
 `zeg update` (alias `zeg upgrade`) replaces the running executable with an
 archive from the release directory. `make packages` builds every platform and
@@ -14,16 +14,20 @@ same flat layout the installer reads, so both entry points are described by one
 directory:
 
 ```sh
-curl -fsSL https://zeg.joey.net.cn/install.sh | sh     # one-liner install
+curl -fsSL https://zeg.joey.net.cn/install.sh | sh     # one-liner install (latest)
 zeg update                                             # same feed, self-update
 ```
+
+The one-liner installer defaults to `latest` (read from `latest.txt` next to
+the archives), so it does not need editing for each release. Pin a version with
+`sh -s -- --version 0.1.1` or `ZEG_VERSION=0.1.1`.
 
 ## Usage
 
 ```bash
 zeg update --check                                 # show current/latest; change nothing
 zeg update                                         # install only if a newer version exists
-zeg update --force                                 # reinstall even the same version (repair/rollback)
+zeg update -f                                      # reinstall even the same version (repair/rollback; --force also works)
 zeg update 0.2.0                                   # install a specific version
 zeg update --from https://mirror.example.com/zeg   # use a different source
 ```

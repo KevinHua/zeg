@@ -133,7 +133,8 @@ for entry in $TARGETS; do
     # install.sh ends with `exit 0`; the payload is placed after it inside a
     # here-doc so the whole file remains valid for `sh -n`.
     {
-        printf '\n# __ZEG_PAYLOAD_PACKAGE=%s\n' "$pkg"
+        printf '\n# __ZEG_PAYLOAD_VERSION=%s\n' "$VERSION"
+        printf '# __ZEG_PAYLOAD_PACKAGE=%s\n' "$pkg"
         printf '# __ZEG_PAYLOAD_SHA256=%s\n' "$sha"
         printf ": <<'__ZEG_SELF_EXTRACT_PAYLOAD__'\n"
         printf '__ZEG_PAYLOAD_BEGIN__\n'

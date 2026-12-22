@@ -237,10 +237,10 @@ installers: packages
 #                        self-extract-SHA256SUMS)
 #   <site>/install.sh -> $(DEPLOY_ROOT)/releases/install.sh  (`curl … | sh`,
 #                        served by the portal as `/install.sh`)
-# `dist/zeg-install.sh` is *not* published: `packaging/install.sh` already bakes
-# the same DEFAULT_VERSION/DEFAULT_BASE_URL, so the generated file is byte
-# identical to /install.sh on this deployment (`make installer` exists for forks
-# that bake a different repo/feed).
+# `dist/zeg-install.sh` is *not* published: `packaging/install.sh` already
+# defaults to `latest` and the same DEFAULT_BASE_URL, so the generated file is
+# byte identical to /install.sh on this deployment (`make installer` exists for
+# forks that bake a different repo/feed).
 # Installer artefacts are staged inside the site tree first, so the single
 # `rsync --delete` publishes them together with the archives.
 #

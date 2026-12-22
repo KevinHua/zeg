@@ -1,6 +1,6 @@
 # Layouts (`-l/--layout`)
 
-> Last updated: 2026-11-26
+> Last updated: 2026-12-22
 
 zeg can use `-l/--layout` when **creating a new session** to select a KDL layout
 file or a built-in layout name. The layout controls the pane structure of the
@@ -183,7 +183,10 @@ it opens as a normal split on the explorer's right (never above or below).
 pico need no LOCKED mode.
 Pressing Enter on a directory makes that directory the file-tree root;
 Enter/double-click on a non-text file copies its absolute path, while `y`
-copies the complete path of any selected file or directory. Copies go to both
+copies the complete path of any selected file or directory; `d` exposes the
+selected regular file for download (browser in a web terminal; `zeg attach
+--url` saves it into `<user Downloads>/zeg` and shows the path or error on the
+status bar). Copies go to both
 the system clipboard and zeg's in-memory clipboard: `copy_command` (injected as
 `pbcopy` on macOS when unset) handles the system clipboard, and OSC 52 lets the
 server mirror the text into the in-memory clipboard. `Cmd+V` and zeg's `Ctrl+V`

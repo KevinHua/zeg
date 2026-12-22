@@ -1644,6 +1644,14 @@ pub const Server = struct {
                 defer if (p.url.len > 0) self.allocator.free(p.url);
                 self.client_fd_state.sendToOne(p.client_id, .{ .open_url = .{ .url = p.url } });
             },
+            .download_file => |p| {
+                // Broadcast to every client: web pages turn it into a gateway
+                // download, remote-attach shims fetch it locally, native
+                // clients ignore it. The path is owned by the screen thread's
+                // allocator and freed after the synchronous broadcast.
+                defer if (p.path.len > 0) self.allocator.free(p.path);
+                self.client_fd_state.writeMsgToAllClients(.{ .download_file = .{ .path = p.path } });
+            },
             .unblock_cli_pipe_input => |p| {
                 // `pipe_name` is owned by the route/plugin thread (shared allocator).
                 defer if (p.pipe_name.len > 0) self.allocator.free(p.pipe_name);

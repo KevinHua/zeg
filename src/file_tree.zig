@@ -128,6 +128,9 @@ const Entry = struct {
     name: []const u8,
     is_dir: bool,
     depth: usize,
+    /// True only for a real regular file (symlinks/devices/FIFOs are not
+    /// downloadable).
+    is_regular: bool = false,
     /// Synthetic ".." entry at the first position; activating it changes the
     /// explorer root to the parent directory (no cwd confinement).
     is_parent: bool = false,
@@ -176,6 +179,7 @@ const Event = union(enum) {
     page_down,
     toggle_dir,
     copy_path,
+    download,
     wheel_up,
     wheel_down,
     mouse: MouseEvent,
@@ -375,6 +379,7 @@ const App = struct {
                 .path = full,
                 .name = name,
                 .is_dir = item.kind == .directory,
+                .is_regular = item.kind == .file,
                 .depth = depth,
             }) catch {
                 self.allocator.free(full);
@@ -459,6 +464,44 @@ const App = struct {
     fn copySelectedPath(self: *App) void {
         const entry = self.selectedEntry() orelse return;
         self.copyPath(entry.path);
+    }
+
+    /// `d` asks zeg's server side to expose the selected regular file for
+    /// download. The request travels to the server as an internal OSC 5522
+    /// sequence (base64 of the absolute path), which the server forwards to the
+    /// web terminal (browser download) and to remote-attach clients (auto-save
+    /// on the user's machine).
+    fn downloadSelectedFile(self: *App) void {
+        const entry = self.selectedEntry() orelse return;
+        if (entry.is_parent or entry.is_dir or !entry.is_regular) {
+            self.setStatus("download: select a regular file", .{});
+            return;
+        }
+        if (!std.unicode.utf8ValidateSlice(entry.path)) {
+            self.setStatus("download: unsupported path", .{});
+            return;
+        }
+        const encoder = std.base64.standard.Encoder;
+        const b64_len = encoder.calcSize(entry.path.len);
+        // Keep the complete OSC inside the server grid's 4096-byte OSC buffer.
+        if (b64_len + 32 > 4000) {
+            self.setStatus("download: path too long", .{});
+            return;
+        }
+        const encoded = self.allocator.alloc(u8, b64_len) catch {
+            self.setStatus("download: out of memory", .{});
+            return;
+        };
+        defer self.allocator.free(encoded);
+        _ = encoder.encode(encoded, entry.path);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        out.appendSlice(self.allocator, "\x1b]5522;zeg-download;") catch return;
+        out.appendSlice(self.allocator, encoded) catch return;
+        out.append(self.allocator, 0x07) catch return;
+        writeAll(out.items);
+        self.setStatus("download: {s}", .{entry.name});
     }
 
     fn collapseOrParent(self: *App) void {
@@ -665,6 +708,7 @@ const App = struct {
             'G' => return .end,
             ' ' => return .toggle_dir,
             'y' => return .copy_path,
+            'd' => return .download,
             0x1b => return try self.readEscape(),
             else => return .unknown,
         }
@@ -758,6 +802,7 @@ const App = struct {
                 }
             },
             .copy_path => self.copySelectedPath(),
+            .download => self.downloadSelectedFile(),
             .quit => return false,
             .unknown => {},
             .mouse => |mouse| {
@@ -915,6 +960,7 @@ fn appendHintLine(
     const hints_with_quit = [_]HintSegment{
         .{ .key = "Enter", .label = " open  " },
         .{ .key = "y", .label = " copy  " },
+        .{ .key = "d", .label = " download  " },
         .{ .key = ".", .label = " hidden  " },
         .{ .key = "space", .label = " toggle  " },
         .{ .key = "r", .label = " refresh  " },
@@ -926,6 +972,7 @@ fn appendHintLine(
     const hints_without_quit = [_]HintSegment{
         .{ .key = "Enter", .label = " open  " },
         .{ .key = "y", .label = " copy  " },
+        .{ .key = "d", .label = " download  " },
         .{ .key = ".", .label = " hidden  " },
         .{ .key = "space", .label = " toggle  " },
         .{ .key = "r", .label = " refresh" },
@@ -1074,24 +1121,24 @@ test "zeg file_tree appendHintLine 窄宽度从后隐藏菜单名保留按键" {
     try std.testing.expect(std.mem.indexOf(u8, full.items, "copy") != null);
     try std.testing.expect(std.mem.indexOf(u8, full.items, "quit") != null);
 
-    // 26 columns fit "Enter open" plus the bare keys of the remaining hints.
+    // 27 content columns (cols-1) fit "Enter open" plus the bare keys.
     var wide: std.ArrayList(u8) = .empty;
     defer wide.deinit(allocator);
-    try appendHintLine(&wide, allocator, 1, 26, 7, 8, true);
+    try appendHintLine(&wide, allocator, 1, 28, 7, 8, true);
     try std.testing.expect(std.mem.indexOf(u8, wide.items, " open  ") != null);
     try std.testing.expect(std.mem.indexOf(u8, wide.items, "copy") == null);
     try std.testing.expect(std.mem.indexOf(u8, wide.items, "hidden") == null);
     try std.testing.expect(std.mem.indexOf(u8, wide.items, "space") != null);
     try std.testing.expect(std.mem.indexOf(u8, wide.items, "quit") == null);
 
-    // 20 columns hide every label but keep every key letter.
+    // 21 content columns hide every label but keep every key letter.
     var narrow: std.ArrayList(u8) = .empty;
     defer narrow.deinit(allocator);
-    try appendHintLine(&narrow, allocator, 1, 20, 7, 8, true);
-    for ([_][]const u8{ "open", "copy", "hidden", "toggle", "refresh", "quit" }) |label| {
+    try appendHintLine(&narrow, allocator, 1, 22, 7, 8, true);
+    for ([_][]const u8{ "open", "copy", "download", "hidden", "toggle", "refresh", "quit" }) |label| {
         try std.testing.expect(std.mem.indexOf(u8, narrow.items, label) == null);
     }
-    for ([_][]const u8{ "Enter", "y", ".", "space", "r", "q" }) |key| {
+    for ([_][]const u8{ "Enter", "y", "d", ".", "space", "r", "q" }) |key| {
         try std.testing.expect(std.mem.indexOf(u8, narrow.items, key) != null);
     }
 

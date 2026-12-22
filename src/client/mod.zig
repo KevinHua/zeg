@@ -1,5 +1,4 @@
 /// Client — connects to server, sends input, renders output.
-
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -34,6 +33,8 @@ pub const KittyKeyboardParser = keyboard_parser.KittyKeyboardParser;
 pub const stdin_handler = @import("stdin_handler.zig");
 pub const StdinHandler = stdin_handler.StdinHandler;
 
+// Remote attach over WebSocket (shared session URLs).
+pub const remote = @import("remote.zig");
 
 // OS input/output abstraction.
 pub const os_input_output = @import("os_input_output.zig");
@@ -178,4 +179,5 @@ test "zeg client mod exports" {
 // key parser keeps its own test binary (see `build.zig`).
 comptime {
     _ = @import("session.zig");
+    _ = @import("remote.zig");
 }

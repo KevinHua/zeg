@@ -235,6 +235,11 @@ pub const ServerInstruction = union(enum) {
     /// Ask a web client to open a clicked URL in its browser. Ignored by
     /// native clients (the screen only sends it to `is_web` clients).
     open_url_to_client: struct { client_id: u16, url: []const u8 },
+    /// A pane requested a server-side file download (the file tree's `d`
+    /// hotkey); the server broadcasts `download_file` to every attached
+    /// client. The path is owned by the screen thread's allocator and freed
+    /// after the broadcast.
+    download_file: struct { path: []const u8 },
     switch_session: struct { session_id: usize, name: []const u8 },
     unblock_cli_pipe_input: struct { pipe_name: []const u8 },
     cli_pipe_output: struct { pipe_name: []const u8, output: []const u8 },
@@ -342,6 +347,7 @@ pub fn freeServerInstruction(allocator: std.mem.Allocator, instr: ServerInstruct
         .log => |p| freeLines(allocator, p.lines),
         .log_error => |p| freeLines(allocator, p.lines),
         .open_url_to_client => |p| if (p.url.len > 0) allocator.free(p.url),
+        .download_file => |p| if (p.path.len > 0) allocator.free(p.path),
         .switch_session => |p| if (p.name.len > 0) allocator.free(p.name),
         .unblock_cli_pipe_input => |p| if (p.pipe_name.len > 0) allocator.free(p.pipe_name),
         .cli_pipe_output => |p| {

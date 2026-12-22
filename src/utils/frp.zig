@@ -953,72 +953,117 @@ fn mkdirAll(path: []const u8) void {
     }
 }
 
-/// Write the supervisor pid (0600). Best effort.
-pub fn writeLoginPid(allocator: std.mem.Allocator, pid: u32) void {
-    const dir = defaultLoginPidPath(allocator) catch return;
-    defer allocator.free(dir);
-    const path = std.fmt.allocPrint(allocator, "{s}login.pid", .{dir}) catch return;
-    defer allocator.free(path);
+const PidC = struct {
+    extern "c" fn open(p: [*:0]const u8, flags: i32, ...) i32;
+    extern "c" fn read(fd: i32, buf: [*]u8, n: usize) isize;
+    extern "c" fn write(fd: i32, buf: [*]const u8, n: usize) isize;
+    extern "c" fn close(fd: i32) i32;
+    extern "c" fn kill(pid: i32, sig: i32) i32;
+    extern "c" fn unlink(p: [*:0]const u8) c_int;
+};
 
-    const Cx = struct {
-        extern "c" fn open(p: [*:0]const u8, flags: i32, ...) i32;
-        extern "c" fn write(fd: i32, buf: [*]const u8, n: usize) isize;
-        extern "c" fn close(fd: i32) i32;
-    };
+fn pidFilePath(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+    const dir = try defaultLoginPidPath(allocator);
+    defer allocator.free(dir);
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ dir, name });
+}
+
+fn writePidAt(allocator: std.mem.Allocator, path: []const u8, pid: u32) void {
     // Create the whole chain (`$XDG_DATA_HOME/zeg/frp`): a single mkdir of the
     // leaf fails while `zeg/` is still missing, which used to lose the pid
-    // silently — and then `zeg web --logout` could not stop the supervisor.
+    // silently — and then `zeg web --logout` could not stop the process.
     if (std.fs.path.dirname(path)) |d| mkdirAll(d);
     const z = allocator.dupeSentinel(u8, path, 0) catch return;
     defer allocator.free(z);
-    const fd = Cx.open(z.ptr, @bitCast(std.posix.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }), @as(u32, 0o600));
+    const fd = PidC.open(z.ptr, @bitCast(std.posix.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }), @as(u32, 0o600));
     if (fd < 0) return;
-    defer _ = Cx.close(fd);
+    defer _ = PidC.close(fd);
     var buf: [32]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, "{d}\n", .{pid}) catch return;
-    _ = Cx.write(fd, text.ptr, text.len);
+    _ = PidC.write(fd, text.ptr, text.len);
+}
+
+fn readPidAt(allocator: std.mem.Allocator, path: []const u8) ?u32 {
+    const z = allocator.dupeSentinel(u8, path, 0) catch return null;
+    defer allocator.free(z);
+    const fd = PidC.open(z.ptr, 0);
+    if (fd < 0) return null;
+    defer _ = PidC.close(fd);
+    var buf: [32]u8 = undefined;
+    const n = PidC.read(fd, &buf, buf.len);
+    if (n <= 0) return null;
+    const text = std.mem.trim(u8, buf[0..@intCast(n)], " \t\r\n");
+    return std.fmt.parseInt(u32, text, 10) catch null;
+}
+
+fn removePidAt(allocator: std.mem.Allocator, path: []const u8) void {
+    const z = allocator.dupeSentinel(u8, path, 0) catch return;
+    defer allocator.free(z);
+    _ = PidC.unlink(z.ptr);
+}
+
+fn pidAlive(pid: u32) bool {
+    return PidC.kill(@intCast(pid), 0) == 0;
+}
+
+fn clearPidIfAt(allocator: std.mem.Allocator, path: []const u8, pid: u32) void {
+    const current = readPidAt(allocator, path) orelse return;
+    if (current == pid) removePidAt(allocator, path);
+}
+
+/// Write the supervisor pid (0600). Best effort.
+pub fn writeLoginPid(allocator: std.mem.Allocator, pid: u32) void {
+    const path = pidFilePath(allocator, "login.pid") catch return;
+    defer allocator.free(path);
+    writePidAt(allocator, path, pid);
 }
 
 /// PID recorded by a running `zeg web --login`, or null.
 pub fn readLoginPid(allocator: std.mem.Allocator) ?u32 {
-    const dir = defaultLoginPidPath(allocator) catch return null;
-    defer allocator.free(dir);
-    const path = std.fmt.allocPrint(allocator, "{s}login.pid", .{dir}) catch return null;
+    const path = pidFilePath(allocator, "login.pid") catch return null;
     defer allocator.free(path);
-
-    const Cx = struct {
-        extern "c" fn open(p: [*:0]const u8, flags: i32, ...) i32;
-        extern "c" fn read(fd: i32, buf: [*]u8, n: usize) isize;
-        extern "c" fn close(fd: i32) i32;
-        extern "c" fn kill(pid: i32, sig: i32) i32;
-    };
-    const z = allocator.dupeSentinel(u8, path, 0) catch return null;
-    defer allocator.free(z);
-    const fd = Cx.open(z.ptr, 0);
-    if (fd < 0) return null;
-    defer _ = Cx.close(fd);
-    var buf: [32]u8 = undefined;
-    const n = Cx.read(fd, &buf, buf.len);
-    if (n <= 0) return null;
-    const text = std.mem.trim(u8, buf[0..@intCast(n)], " \t\r\n");
-    const pid = std.fmt.parseInt(u32, text, 10) catch return null;
+    const pid = readPidAt(allocator, path) orelse return null;
     // Stale pid file (process gone): treat as absent.
-    if (Cx.kill(@intCast(pid), 0) != 0) return null;
+    if (!pidAlive(pid)) return null;
     return pid;
 }
 
 /// Remove the supervisor pid file.
 pub fn clearLoginPid(allocator: std.mem.Allocator) void {
-    const dir = defaultLoginPidPath(allocator) catch return;
-    defer allocator.free(dir);
-    const path = std.fmt.allocPrint(allocator, "{s}login.pid", .{dir}) catch return;
+    const path = pidFilePath(allocator, "login.pid") catch return;
     defer allocator.free(path);
-    const z = allocator.dupeSentinel(u8, path, 0) catch return;
-    defer allocator.free(z);
-    const Cx = struct {
-        extern "c" fn unlink(p: [*:0]const u8) c_int;
-    };
-    _ = Cx.unlink(z.ptr);
+    removePidAt(allocator, path);
+}
+
+/// Remove the supervisor pid file only if it still names `pid`. A newer
+/// supervisor may already own the file; an older one exiting must not erase it.
+pub fn clearLoginPidIf(allocator: std.mem.Allocator, pid: u32) void {
+    const path = pidFilePath(allocator, "login.pid") catch return;
+    defer allocator.free(path);
+    clearPidIfAt(allocator, path, pid);
+}
+
+/// Write the pid of the `frpc` child started by the login supervisor.
+pub fn writeFrpcPid(allocator: std.mem.Allocator, pid: u32) void {
+    const path = pidFilePath(allocator, "frpc.pid") catch return;
+    defer allocator.free(path);
+    writePidAt(allocator, path, pid);
+}
+
+/// PID of a live `frpc` child recorded by the supervisor, or null.
+pub fn readFrpcPid(allocator: std.mem.Allocator) ?u32 {
+    const path = pidFilePath(allocator, "frpc.pid") catch return null;
+    defer allocator.free(path);
+    const pid = readPidAt(allocator, path) orelse return null;
+    if (!pidAlive(pid)) return null;
+    return pid;
+}
+
+/// Clear the recorded frpc pid only if it still belongs to `pid`.
+pub fn clearFrpcPidIf(allocator: std.mem.Allocator, pid: u32) void {
+    const path = pidFilePath(allocator, "frpc.pid") catch return;
+    defer allocator.free(path);
+    clearPidIfAt(allocator, path, pid);
 }
 
 /// Is an `frpc -c <config_path>` process already running? Used so a second

@@ -128,6 +128,14 @@ pub const WebStickyModifiersMsg = struct {
     shift: bool = false,
 };
 
+/// Ask the session screen to show a transient status-bar hint (used by the
+/// remote-attach shim to report a local file-tree download result back to the
+/// session, which paints it for every attached client).
+pub const ShowStatusHintMsg = struct {
+    text: []const u8,
+    duration_ms: u32 = 5000,
+};
+
 // ---------------------------------------------------------------------------
 // ClientToServerMsg
 // ---------------------------------------------------------------------------
@@ -158,6 +166,7 @@ pub const ClientToServerMsg = union(enum) {
     host_terminal_theme_changed: HostTerminalThemeChangedMsg,
     list_sessions: ListSessionsMsg,
     web_sticky_modifiers: WebStickyModifiersMsg,
+    show_status_hint: ShowStatusHintMsg,
 };
 
 // ---------------------------------------------------------------------------

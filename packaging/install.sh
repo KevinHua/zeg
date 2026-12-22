@@ -24,9 +24,12 @@
 # maintainer-level details live in docs/windows-wsl.md (not shipped).
 set -eu
 
-# Change these defaults when publishing releases. They can be overridden with
-# ZEG_VERSION / ZEG_REPO / ZEG_BASE_URL or the options below.
-DEFAULT_VERSION="0.1.0"
+# Default to the newest published release (read from latest.txt) so routine
+# releases do not require editing this script. Pin a version with
+# --version VERSION or ZEG_VERSION.
+DEFAULT_VERSION="latest"
+# Release endpoints can be overridden with ZEG_VERSION / ZEG_REPO / ZEG_BASE_URL
+# or the options below.
 # Hosted release directory (flat layout: latest.txt, SHA256SUMS and the
 # zeg-<version>-<os>-<arch>[-gnu].tar.gz archives). This is where
 # `packaging/make-release.sh` publishes and what `zeg update` uses by default.
@@ -64,8 +67,9 @@ zeg installer
 Usage: sh install.sh [OPTIONS]
 
 Options:
-  --version VERSION   Release version (default: $DEFAULT_VERSION; "latest"
-                      reads latest.txt from the release directory)
+  --version VERSION   Release version (default: latest; "latest" reads
+                      latest.txt from the release directory, or the GitHub
+                      API when --repo is used)
   --repo OWNER/REPO   GitHub repository hosting the releases (alternative to
                       the hosted feed; "latest" then uses the GitHub API)
   --base-url URL      Directory containing the release archives
@@ -412,42 +416,137 @@ fetch_stdout() {
     esac
 }
 
+github_latest_version() {
+    api="https://api.github.com/repos/$REPO/releases/latest"
+    json=$(fetch_stdout "$api") || die "could not query $api"
+    tag=$(printf '%s\n' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1)
+    [ -n "$tag" ] || die "could not determine the latest release version from $api"
+    printf '%s\n' "$tag"
+}
+
 resolve_latest_version() {
-    # 1) latest.txt next to the archives (hosted feed / local dist directory).
+    # When a repository is configured without an explicit base URL, ask its
+    # GitHub API first (a fork's default repository should not hit the
+    # upstream hosted feed).
+    if [ -z "${BASE_URL:-}" ] && [ -n "$REPO" ]; then
+        github_latest_version
+        return 0
+    fi
+    # latest.txt next to the archives (explicit/local dist or hosted feed).
     for base in "${BASE_URL:-}" "${ZEG_LOCAL_DIST:-}" "$DEFAULT_BASE_URL"; do
         [ -n "$base" ] || continue
         if txt=$(fetch_stdout "$base/latest.txt" 2>/dev/null); then
             tag=$(printf '%s\n' "$txt" | sed -n '1{s/[[:space:]]*$//;p;q;}')
             case "$tag" in
-                [0-9]*) printf '%s\n' "${tag#v}"; return 0 ;;
+                v[0-9]*) printf '%s\n' "${tag#v}"; return 0 ;;
+                [0-9]*) printf '%s\n' "$tag"; return 0 ;;
             esac
         fi
     done
-    # 2) GitHub API when a repository was given.
     if [ -n "$REPO" ]; then
-        api="https://api.github.com/repos/$REPO/releases/latest"
-        json=$(fetch_stdout "$api") || die "could not query $api"
-        tag=$(printf '%s\n' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1)
-        [ -n "$tag" ] || die "could not determine the latest release version from $api"
-        printf '%s\n' "$tag"
+        github_latest_version
         return 0
     fi
-    die "--version latest: no latest.txt at ${BASE_URL:-$DEFAULT_BASE_URL} (pass --version or --repo)"
+    die "could not determine the latest version: no latest.txt at ${BASE_URL:-$DEFAULT_BASE_URL} (pass --version or --repo)"
 }
 
+# Resolve a self-extracting installer's bundled metadata before touching the
+# network: the payload is offline and always pinned to its own version.
+EMBEDDED=0
+EMBEDDED_PACKAGE=
+EMBEDDED_SHA256=
+EMBEDDED_VERSION=
+if has_embedded_payload; then
+    EMBEDDED=1
+    EMBEDDED_PACKAGE=$(embedded_meta PACKAGE)
+    EMBEDDED_SHA256=$(embedded_meta SHA256)
+    EMBEDDED_VERSION=$(embedded_meta VERSION)
+fi
+
+script_path=$0
+script_dir=
+case "$script_path" in
+    */*) script_dir=$(CDPATH= cd -- "$(dirname -- "$script_path")" 2>/dev/null && pwd || true) ;;
+esac
+
+# Locate a local release directory (ZEG_LOCAL_DIST, next to the script, PWD).
+find_local_dist() {
+    lookup=$1
+    [ -z "$BASE_URL" ] && [ -z "$LOCAL_DIR" ] && [ "$EMBEDDED" -eq 0 ] || return 0
+    for candidate in \
+        "${ZEG_LOCAL_DIST:-}" \
+        "${script_dir:-}" \
+        "${script_dir:+$script_dir/../dist}" \
+        "${script_dir:+$script_dir/dist}" \
+        "$PWD" \
+        "$PWD/dist"
+    do
+        if [ -n "$candidate" ] && [ -d "$candidate" ] && \
+           ls "$candidate/$lookup" >/dev/null 2>&1; then
+            BASE_URL=$candidate
+            return 0
+        fi
+    done
+}
+
+# Running the script from an extracted package: install its bundled binary
+# directly instead of downloading anything.
+LOCAL_BIN=
+if [ "$EMBEDDED" -eq 0 ] && [ -z "$BASE_URL" ] && [ -n "$LOCAL_DIR" ]; then
+    [ -x "$LOCAL_DIR/bin/zeg" ] || die "$LOCAL_DIR has no bin/zeg; build it first (zig build)"
+    LOCAL_BIN=$LOCAL_DIR/bin/zeg
+fi
+
+# Prefer a release directory next to the script/PWD over the network. With the
+# default `latest` that directory is identified by latest.txt; an explicit
+# version matches its archive directly.
+if [ "$VERSION" != latest ]; then
+    PACKAGE="zeg-$VERSION-$OS-$ARCH.tar.gz"
+    if [ "$OS" = linux ] && [ "$LIBC" = gnu ]; then
+        PACKAGE="zeg-$VERSION-$OS-$ARCH-gnu.tar.gz"
+    fi
+    find_local_dist "$PACKAGE"
+else
+    find_local_dist latest.txt
+fi
+
+# A binary bundled next to the script (extracted package / source tree) also
+# avoids the network.
+if [ "$EMBEDDED" -eq 0 ] && [ -z "$BASE_URL" ] && [ -z "$LOCAL_DIR" ] && [ -z "$LOCAL_BIN" ]; then
+    for candidate in \
+        "${script_dir:+$script_dir/../../bin/zeg}" \
+        "${script_dir:+$script_dir/bin/zeg}" \
+        "$PWD/bin/zeg"
+    do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            LOCAL_BIN=$candidate
+            break
+        fi
+    done
+fi
+
+was_latest=0
+if [ "$VERSION" = latest ]; then
+    was_latest=1
+    if [ "$EMBEDDED" -eq 1 ]; then
+        [ -n "$EMBEDDED_VERSION" ] || die "embedded installer has no version metadata; pass --version VERSION"
+        VERSION=$EMBEDDED_VERSION
+    elif [ -n "$LOCAL_BIN" ]; then
+        # Local build/extracted tree: show the binary's own version instead of
+        # the `latest` placeholder (fall back to latest if it cannot report).
+        detected=$("$LOCAL_BIN" --version 2>/dev/null | awk '{print $2; exit}')
+        [ -n "$detected" ] && VERSION=$detected
+    else
+        VERSION=$(resolve_latest_version)
+    fi
+fi
 
 PACKAGE="zeg-$VERSION-$OS-$ARCH.tar.gz"
 if [ "$OS" = linux ] && [ "$LIBC" = gnu ]; then
     PACKAGE="zeg-$VERSION-$OS-$ARCH-gnu.tar.gz"
 fi
 
-EMBEDDED=0
-EMBEDDED_PACKAGE=
-EMBEDDED_SHA256=
-if has_embedded_payload; then
-    EMBEDDED=1
-    EMBEDDED_PACKAGE=$(embedded_meta PACKAGE)
-    EMBEDDED_SHA256=$(embedded_meta SHA256)
+if [ "$EMBEDDED" -eq 1 ]; then
     if [ -n "$EMBEDDED_PACKAGE" ] && [ "$EMBEDDED_PACKAGE" != "$PACKAGE" ]; then
         # The unsuffixed Linux package is the *static musl* build, so an
         # installer carrying it works on a glibc host too — that is the whole
@@ -471,48 +570,10 @@ if has_embedded_payload; then
     fi
 fi
 
-# Explicit base URL wins; otherwise find a local dist/ directory, then fall back
-# to GitHub releases.
-if [ "$EMBEDDED" -eq 0 ] && [ -z "$BASE_URL" ] && [ -z "$LOCAL_DIR" ]; then
-    script_path=$0
-    script_dir=
-    case "$script_path" in
-        */*) script_dir=$(CDPATH= cd -- "$(dirname -- "$script_path")" 2>/dev/null && pwd || true) ;;
-    esac
-    for candidate in \
-        "${ZEG_LOCAL_DIST:-}" \
-        "${script_dir:-}" \
-        "${script_dir:+$script_dir/../dist}" \
-        "${script_dir:+$script_dir/dist}" \
-        "$PWD" \
-        "$PWD/dist"
-    do
-        if [ -n "$candidate" ] && [ -d "$candidate" ] && \
-           ls "$candidate/$PACKAGE" >/dev/null 2>&1; then
-            BASE_URL=$candidate
-            break
-        fi
-    done
-fi
-
-# Running the script from an extracted package: install its bundled binary
-# directly instead of downloading anything.
-LOCAL_BIN=
-if [ "$EMBEDDED" -eq 0 ] && [ -z "$BASE_URL" ] && [ -n "$LOCAL_DIR" ]; then
-    [ -x "$LOCAL_DIR/bin/zeg" ] || die "$LOCAL_DIR has no bin/zeg; build it first (zig build)"
-    LOCAL_BIN=$LOCAL_DIR/bin/zeg
-fi
-if [ "$EMBEDDED" -eq 0 ] && [ -z "$BASE_URL" ] && [ -z "$LOCAL_DIR" ]; then
-    for candidate in \
-        "${script_dir:+$script_dir/../../bin/zeg}" \
-        "${script_dir:+$script_dir/bin/zeg}" \
-        "$PWD/bin/zeg"
-    do
-        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-            LOCAL_BIN=$candidate
-            break
-        fi
-    done
+# If latest was resolved from the network, still prefer a matching archive in
+# a local dist/ directory (for directories without latest.txt).
+if [ "$was_latest" -eq 1 ] && [ "$VERSION" != latest ]; then
+    find_local_dist "$PACKAGE"
 fi
 
 if [ "$EMBEDDED" -eq 0 ] && [ -z "$BASE_URL" ] && [ -z "$LOCAL_BIN" ]; then
@@ -527,10 +588,6 @@ fi
 # A local release directory may be given as a relative path.
 if [ -d "$BASE_URL" ] && [ "${BASE_URL#file://}" = "$BASE_URL" ]; then
     BASE_URL=$(CDPATH= cd -- "$BASE_URL" && pwd)
-fi
-
-if [ "$VERSION" = latest ]; then
-    VERSION=$(resolve_latest_version)
 fi
 
 ARCHIVE_URL="$BASE_URL/$PACKAGE"

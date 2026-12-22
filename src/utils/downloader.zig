@@ -85,6 +85,10 @@ const FileLock = struct {
     users: usize = 0,
 };
 
+/// Result of a cache-aware download: a fresh file was written, or the target
+/// already existed and the request was skipped.
+pub const DownloadOutcome = enum { downloaded, already_exists };
+
 pub const DownloaderError = error{
     /// The server answered with a status other than `200`/`206`.
     UnexpectedHttpStatus,
@@ -240,6 +244,52 @@ pub const Downloader = struct {
         file_name: ?[]const u8,
         timeout_ms: u64,
     ) !void {
+        _ = try self.downloadAuthorized(url, file_name, timeout_ms, null);
+    }
+
+    /// Like `download`, but reports whether the file was fetched or already
+    /// existed in the target directory.
+    pub fn downloadOutcome(
+        self: *Downloader,
+        url: []const u8,
+        file_name: ?[]const u8,
+        timeout_ms: u64,
+    ) !DownloadOutcome {
+        return self.downloadAuthorized(url, file_name, timeout_ms, null);
+    }
+
+    /// Like `download`, but sends `X-Zeg-Token: <token>` (used by the
+    /// remote-attach shim to fetch a file selected in the server-side file tree
+    /// from the gateway's `files/...?path=` endpoint). A dedicated header keeps
+    /// the portal's ForwardAuth from reading the zeg session token as its own
+    /// `Authorization` bearer and rejecting the request with 401.
+    pub fn downloadWithToken(
+        self: *Downloader,
+        url: []const u8,
+        file_name: ?[]const u8,
+        timeout_ms: u64,
+        token: []const u8,
+    ) !void {
+        _ = try self.downloadAuthorized(url, file_name, timeout_ms, token);
+    }
+
+    pub fn downloadWithTokenOutcome(
+        self: *Downloader,
+        url: []const u8,
+        file_name: ?[]const u8,
+        timeout_ms: u64,
+        token: []const u8,
+    ) !DownloadOutcome {
+        return self.downloadAuthorized(url, file_name, timeout_ms, token);
+    }
+
+    fn downloadAuthorized(
+        self: *Downloader,
+        url: []const u8,
+        file_name: ?[]const u8,
+        timeout_ms: u64,
+        bearer: ?[]const u8,
+    ) !DownloadOutcome {
         const io = self.io;
         const a = self.allocator;
 
@@ -268,7 +318,7 @@ pub const Downloader = struct {
 
         if (dir.access(io, name, .{})) |_| {
             logging.log(.debug, "downloader", "already downloaded: {s}", .{name});
-            return;
+            return .already_exists;
         } else |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
@@ -288,6 +338,7 @@ pub const Downloader = struct {
             name: []const u8,
             file: *Io.File,
             downloaded: u64,
+            bearer: ?[]const u8,
 
             fn run(req: *@This()) anyerror!void {
                 const io_ = req.io;
@@ -303,17 +354,26 @@ pub const Downloader = struct {
 
                 const uri = try std.Uri.parse(req.url);
                 var range_buf: [64]u8 = undefined;
-                var extra_headers: [1]http.Header = undefined;
+                var extra_headers: [2]http.Header = undefined;
+                var header_count: usize = 0;
                 if (req.downloaded > 0) {
                     // Resume: ask for the remainder of the file.
-                    extra_headers[0] = .{
+                    extra_headers[header_count] = .{
                         .name = "range",
                         .value = std.fmt.bufPrint(&range_buf, "bytes={d}-", .{req.downloaded}) catch unreachable,
                     };
+                    header_count += 1;
                     logging.log(.debug, "downloader", "resuming {s} at {d} bytes", .{ req.name, req.downloaded });
                 }
+                if (req.bearer) |tok| {
+                    extra_headers[header_count] = .{
+                        .name = "x-zeg-token",
+                        .value = tok,
+                    };
+                    header_count += 1;
+                }
                 var r = try client.request(.GET, uri, .{
-                    .extra_headers = extra_headers[0..@intFromBool(req.downloaded > 0)],
+                    .extra_headers = extra_headers[0..header_count],
                     // No compression: the body is stored verbatim. (zeg sends
                     // Content-Type instead of Accept; kept for servers that look at it.)
                     .headers = .{
@@ -362,6 +422,7 @@ pub const Downloader = struct {
             .name = name,
             .file = &file,
             .downloaded = downloaded,
+            .bearer = bearer,
         };
         try timedRun(a, io, timeout_ms, url, void, Request.run, .{&request});
 
@@ -369,6 +430,7 @@ pub const Downloader = struct {
         // must not look like a cached file.
         try dir.rename(part_name, dir, name, io);
         logging.log(.debug, "downloader", "downloaded {s} -> {s}", .{ url, name });
+        return .downloaded;
     }
 
     /// Fetch `url` and return the body as an owned UTF-8 string, without
@@ -756,6 +818,30 @@ test "zeg utils downloader download 首次下载写入文件" {
     try testing.expect(std.mem.indexOf(u8, server.requestHead(), "range:") == null);
     // The .part file must be gone after the rename.
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "sample.wasm.part", .{}));
+}
+
+test "zeg utils downloader downloadWithToken 发送 X-Zeg-Token 头" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const io = fixture.downloader.io;
+
+    const body = "file-body";
+    const resp = try httpResponse("200 OK", "content-type: application/octet-stream\r\n", body);
+    defer testing.allocator.free(resp);
+
+    var server: TestServer = .{ .io = io };
+    try server.start(io, &.{resp});
+
+    const url = try fixture.url(server.port(), "/files/sess/?path=%2Ftmp%2Freport.log");
+    defer testing.allocator.free(url);
+
+    try fixture.downloader.downloadWithToken(url, "report.log", default_test_timeout_ms, "secret-token");
+    server.join();
+
+    const written = try fixture.readFile("report.log");
+    defer testing.allocator.free(written);
+    try testing.expectEqualStrings(body, written);
+    try testing.expect(std.mem.indexOf(u8, server.requestHead(), "x-zeg-token: secret-token") != null);
 }
 
 test "zeg utils downloader download 已存在时跳过请求" {

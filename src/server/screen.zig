@@ -11,7 +11,6 @@ const SerializedTab = session_serialization.SerializedTab;
 /// Clipboard helper: fork + pipe + exec pbcopy, write text to stdin.
 /// (`open(2)` flags are bitcast from `std.posix.O`; the raw O_* values differ
 /// between macOS and Linux, so they must not be hard-coded.)
-
 /// Number of terminal rows consumed by chrome (tab bar + status bar).
 const CHROME_HEIGHT: usize = 2;
 /// Secondary-menu title flash: two fast on/off cycles in 800ms.
@@ -628,6 +627,9 @@ pub const ScreenInstruction = union(enum) {
     /// Set the chrome title from the server (after `set_session_title`).
     /// The slice is owned by the screen thread.
     session_title: struct { title: []const u8 },
+    /// Show a transient status-bar hint requested by a client (remote-attach
+    /// download results). `text` is owned by the screen thread.
+    show_status_hint: struct { text: []const u8, duration_ms: u32 = 5000 },
     /// One typed chunk for the SESSION menu's title prompt (owned by screen).
     session_title_input: struct { client_id: ClientId, input: []const u8 },
     rename_terminal_pane: struct { client_id: ClientId, pane_id: u32, name: []const u8 },
@@ -1192,9 +1194,101 @@ pub const PaneAtScreenPos = struct {
 /// A detected link under the mouse, in combined-buffer coordinates.
 const LinkHit = struct {
     pane_id: u32,
-    row: usize,
+    /// Combined-buffer row index of the logical line's first physical row.
+    line_start_row: usize,
+    /// Link cell range in the concatenated logical-line cells.
     span: link_detector.Span,
 };
+
+/// Physical rows of one logical line (a soft-wrapped terminal line), clipped to
+/// the pane's column count.
+const LogicalLineRows = struct {
+    allocator: std.mem.Allocator,
+    start_row: usize,
+    parts: [][]const TerminalCharacter,
+    /// Offset of the queried row in concatenated logical-line cells.
+    row_offset: usize,
+    /// Cell count of the queried row in the logical line.
+    row_len: usize,
+
+    fn deinit(self: *LogicalLineRows) void {
+        self.allocator.free(self.parts);
+    }
+};
+
+/// True when `row_idx` is part of a logical line split over multiple physical
+/// rows by soft wrapping. Hard newlines start a canonical row and are not
+/// joined, so unrelated lines can never merge into one URL.
+fn logicalLineIsWrapped(tp: *const TerminalPane, row_idx: usize) bool {
+    const total_rows = tp.grid.lines_above.items.len + tp.grid.viewport.items.len;
+    if (row_idx >= total_rows) return false;
+    const row = tp.grid.rowAtCombined(row_idx) orelse return false;
+    if (!row.is_canonical) return true;
+    if (row_idx + 1 < total_rows) {
+        if (tp.grid.rowAtCombined(row_idx + 1)) |next| return !next.is_canonical;
+    }
+    return false;
+}
+
+/// Collect every physical row of the soft-wrapped logical line containing
+/// combined row `row_idx`, plus the offset of `row_idx` within it.
+fn collectLogicalLine(
+    allocator: std.mem.Allocator,
+    tp: *const TerminalPane,
+    row_idx: usize,
+) !LogicalLineRows {
+    const total_rows = tp.grid.lines_above.items.len + tp.grid.viewport.items.len;
+    if (row_idx >= total_rows) return error.RowOutOfRange;
+
+    var start = row_idx;
+    while (start > 0) {
+        const cur = tp.grid.rowAtCombined(start) orelse break;
+        if (cur.is_canonical) break;
+        start -= 1;
+    }
+
+    var end = row_idx;
+    while (end + 1 < total_rows) {
+        const next = tp.grid.rowAtCombined(end + 1) orelse break;
+        if (next.is_canonical) break;
+        end += 1;
+    }
+
+    const parts = try allocator.alloc([]const TerminalCharacter, end - start + 1);
+    errdefer allocator.free(parts);
+
+    var running: usize = 0;
+    var row_offset: usize = 0;
+    var row_len: usize = 0;
+    var i = start;
+    while (i <= end) : (i += 1) {
+        const row = tp.grid.rowAtCombined(i) orelse return error.RowOutOfRange;
+        const cells = row.chars.items[0..@min(row.chars.items.len, tp.grid.cols)];
+        if (i == row_idx) {
+            row_offset = running;
+            row_len = cells.len;
+        }
+        parts[i - start] = cells;
+        running += cells.len;
+    }
+
+    return .{
+        .allocator = allocator,
+        .start_row = start,
+        .parts = parts,
+        .row_offset = row_offset,
+        .row_len = row_len,
+    };
+}
+
+/// Copy the full text of a clicked link, joining every wrapped row of its
+/// logical line. Caller owns the result.
+fn linkTextForHit(allocator: std.mem.Allocator, tp: *const TerminalPane, hit: LinkHit) ![]u8 {
+    var line_rows = try collectLogicalLine(allocator, tp, hit.line_start_row);
+    defer line_rows.deinit();
+    var line = link_detector.Line.init(line_rows.parts);
+    return link_detector.spanTextLine(allocator, &line, hit.span);
+}
 
 /// True when this server runs in an SSH session and the user has not supplied
 /// a custom opener. Linux/macOS `xdg-open`/`open` would target the server, not
@@ -1224,31 +1318,67 @@ fn linkHitForPane(tp: *TerminalPane, info: PaneAtScreenPos) ?LinkHit {
     const clamped_x = @min(info.content_x, tp.grid.cols -| 1);
     const row = tp.grid.rowAtCombined(clamped_y) orelse return null;
     const cells = row.chars.items[0..@min(row.chars.items.len, tp.grid.cols)];
-    const span = link_detector.scanAt(cells, clamped_x) orelse return null;
-    return .{ .pane_id = tp.id, .row = clamped_y, .span = span };
+
+    if (!logicalLineIsWrapped(tp, clamped_y)) {
+        const span = link_detector.scanAt(cells, clamped_x) orelse return null;
+        return .{ .pane_id = tp.id, .line_start_row = clamped_y, .span = span };
+    }
+
+    var line_rows = collectLogicalLine(tp.allocator, tp, clamped_y) catch return null;
+    defer line_rows.deinit();
+    if (clamped_x >= line_rows.row_len) return null;
+    var line = link_detector.Line.init(line_rows.parts);
+    const span = link_detector.scanAtLine(&line, line_rows.row_offset + clamped_x) orelse return null;
+    return .{ .pane_id = tp.id, .line_start_row = line_rows.start_row, .span = span };
 }
 
 /// Copy a link with a terminal style overlay. Returns null when the row has no
 /// links, so the caller can render the grid slice directly without allocating.
 fn linkStyledRow(
     allocator: std.mem.Allocator,
-    tp_id: u32,
+    tp: *const TerminalPane,
     row: usize,
     chars: []const TerminalCharacter,
     hovered: ?LinkHit,
 ) !?[]TerminalCharacter {
     var spans_buf: [link_detector.max_spans_per_row]link_detector.Span = undefined;
-    const spans = link_detector.scan(chars, &spans_buf);
+    var line_start_row = row;
+    var row_offset: usize = 0;
+    var row_len = chars.len;
+    var spans: []const link_detector.Span = undefined;
+
+    if (logicalLineIsWrapped(tp, row)) {
+        var line_rows = try collectLogicalLine(allocator, tp, row);
+        defer line_rows.deinit();
+        line_start_row = line_rows.start_row;
+        row_offset = line_rows.row_offset;
+        row_len = @min(chars.len, line_rows.row_len);
+        if (row_len == 0) return null;
+        var line = link_detector.Line.init(line_rows.parts);
+        spans = link_detector.scanLine(&line, &spans_buf);
+    } else {
+        spans = link_detector.scan(chars, &spans_buf);
+    }
     if (spans.len == 0) return null;
 
-    const modified = try allocator.dupe(TerminalCharacter, chars);
+    const row_end = row_offset + row_len;
+    var modified: ?[]TerminalCharacter = null;
+    errdefer if (modified) |m| allocator.free(m);
+
     for (spans) |span| {
+        if (span.end <= row_offset or span.start >= row_end) continue;
+        const local_start = @max(span.start, row_offset) - row_offset;
+        const local_end = @min(span.end, row_end) - row_offset;
+        if (local_start >= local_end or local_start >= chars.len) continue;
+        const end = @min(local_end, chars.len);
+        if (local_start >= end) continue;
+        if (modified == null) modified = try allocator.dupe(TerminalCharacter, chars);
         const is_hovered = if (hovered) |h|
-            h.pane_id == tp_id and h.row == row and h.span.start == span.start and h.span.end == span.end
+            h.pane_id == tp.id and h.line_start_row == line_start_row and
+                h.span.start == span.start and h.span.end == span.end
         else
             false;
-        const end = @min(span.end, modified.len);
-        for (modified[span.start..end]) |*ch| {
+        for (modified.?[local_start..end]) |*ch| {
             ch.styles.underline = AnsiCode{ .on = {} };
             ch.styles.foreground = AnsiCode{ .named_color = .bright_cyan };
             if (is_hovered) {
@@ -2190,6 +2320,7 @@ pub const ScreenThread = struct {
                 };
                 var syncing = false;
                 var clipboard: ?[]u8 = null;
+                var download_file: ?[]u8 = null;
                 var terminal_responses: ?[]u8 = null;
                 if (tab.getPane(p.pane_id)) |pane| {
                     pane.processBytes(p.bytes);
@@ -2204,6 +2335,10 @@ pub const ScreenThread = struct {
                     if (pane.grid.pending_clipboard_update) |c| {
                         clipboard = c;
                         pane.grid.pending_clipboard_update = null;
+                    }
+                    if (pane.grid.pending_download_request) |d| {
+                        download_file = d;
+                        pane.grid.pending_download_request = null;
                     }
                 }
                 self.allocator.free(p.bytes);
@@ -2236,6 +2371,11 @@ pub const ScreenThread = struct {
                             self.forwardClipboardToOuterTerminal(plain, 'c');
                         }
                     } else |_| {}
+                }
+                if (download_file) |path| {
+                    _ = self.bus.senders.sendToServer(.{ .download_file = .{ .path = path } }) catch {
+                        self.allocator.free(path);
+                    };
                 }
                 // Only render if this pane belongs to the active tab.
                 // Background tab output is kept in the grid but doesn't
@@ -3734,6 +3874,10 @@ pub const ScreenThread = struct {
                     break :blk null;
                 };
                 self.renderToBus() catch {};
+            },
+            .show_status_hint => |p| {
+                defer if (p.text.len > 0) self.allocator.free(p.text);
+                self.showStatusHintCopyFor(p.duration_ms, p.text);
             },
             .undo_rename_pane => {
                 if (self.tab_manager.activeTab()) |tab| {
@@ -7424,9 +7568,7 @@ pub const ScreenThread = struct {
     /// the OS default handler (`open` / `xdg-open`). Returns false when the
     /// row vanished (e.g. scrollback changed between hit-test and click).
     fn openLink(self: *ScreenThread, tp: *TerminalPane, hit: LinkHit, client_id: ClientId) bool {
-        const row = tp.grid.rowAtCombined(hit.row) orelse return false;
-        const cells = row.chars.items[0..@min(row.chars.items.len, tp.grid.cols)];
-        const raw = link_detector.spanText(self.allocator, cells, hit.span) catch return false;
+        const raw = linkTextForHit(self.allocator, tp, hit) catch return false;
         var url = raw;
         if (hit.span.kind == .email) {
             url = std.fmt.allocPrint(self.allocator, "mailto:{s}", .{raw}) catch {
@@ -8298,6 +8440,24 @@ pub const ScreenThread = struct {
         self.showStatusHintFmtFor(2500, fmt, args);
     }
 
+    /// Copy an owned/borrowed message into the status buffer and show it for
+    /// `duration_ms`. Used for client-requested notices (remote downloads)
+    /// whose text is not a static literal.
+    fn showStatusHintCopyFor(self: *ScreenThread, duration_ms: u32, msg: []const u8) void {
+        const cap = self.status_hint_buf.len;
+        const n = @min(msg.len, cap);
+        for (msg[0..n], 0..) |c, i| {
+            self.status_hint_buf[i] = if (c < 0x20 or c == 0x7f) ' ' else c;
+        }
+        if (msg.len > n and n >= 3) {
+            @memcpy(self.status_hint_buf[n - 3 .. n], "...");
+        }
+        self.status_hint = self.status_hint_buf[0..n];
+        self.status_hint_until_ms = monotonicMs() + @as(i64, duration_ms);
+        self.refreshHintDeadline();
+        self.renderToBus() catch {};
+    }
+
     fn showStatusHintFmtFor(self: *ScreenThread, duration_ms: i64, comptime fmt: []const u8, args: anytype) void {
         const msg = std.fmt.bufPrint(&self.status_hint_buf, fmt, args) catch blk: {
             // The buffer is large enough for any practical path; fall back to
@@ -9004,7 +9164,7 @@ pub const ScreenThread = struct {
                                 if (try self.highlightSearchRow(chars_slice, tp, idx)) |h_chars| {
                                     try output.writeRow(h_chars, display_row + pane_y_offset + fy, fx, avail_cols);
                                     self.allocator.free(h_chars);
-                                } else if (try linkStyledRow(self.allocator, tp.id, idx, chars_slice, hovered_link)) |l_chars| {
+                                } else if (try linkStyledRow(self.allocator, tp, idx, chars_slice, hovered_link)) |l_chars| {
                                     try output.writeRow(l_chars, display_row + pane_y_offset + fy, fx, avail_cols);
                                     self.allocator.free(l_chars);
                                 } else {
@@ -9139,7 +9299,7 @@ pub const ScreenThread = struct {
                             if (try self.highlightSearchRow(chars_slice, tp, idx)) |h_chars| {
                                 try output.writeRow(h_chars, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                                 self.allocator.free(h_chars);
-                            } else if (try linkStyledRow(self.allocator, tp.id, idx, chars_slice, hovered_link)) |l_chars| {
+                            } else if (try linkStyledRow(self.allocator, tp, idx, chars_slice, hovered_link)) |l_chars| {
                                 try output.writeRow(l_chars, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                                 self.allocator.free(l_chars);
                             } else {
@@ -9307,7 +9467,7 @@ pub const ScreenThread = struct {
                             search_applied = true;
                         }
                         if (!search_applied) {
-                            if (try linkStyledRow(self.allocator, pane.id, idx, chars, hovered_link)) |l| {
+                            if (try linkStyledRow(self.allocator, pane, idx, chars, hovered_link)) |l| {
                                 if (modified) |m| self.allocator.free(m);
                                 modified = l;
                                 chars = l;
@@ -10331,7 +10491,7 @@ test "zeg server screen 状态栏菜单展开与折叠" {
     defer screen_ch.deinit();
     var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
     defer server_ch.deinit();
-    var shared = std.atomic.Value(u8).init(@intFromEnum(utils.data.InputMode.normal));
+    var shared = std.atomic.Value(u8).init(@backingInt(utils.data.InputMode.normal));
     const senders = tbus.ThreadSenders{
         .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
         .shared_mode = &shared,
@@ -10392,7 +10552,7 @@ test "zeg server screen web 客户端禁用 Ctrl+] 状态栏切换" {
     defer screen_ch.deinit();
     var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
     defer server_ch.deinit();
-    var shared = std.atomic.Value(u8).init(@intFromEnum(utils.data.InputMode.normal));
+    var shared = std.atomic.Value(u8).init(@backingInt(utils.data.InputMode.normal));
     const senders = tbus.ThreadSenders{
         .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
         .shared_mode = &shared,
@@ -10431,7 +10591,7 @@ test "zeg server screen 滚轮上滚进入 SCROLL 模式" {
     defer screen_ch.deinit();
     var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
     defer server_ch.deinit();
-    var shared = std.atomic.Value(u8).init(@intFromEnum(utils.data.InputMode.normal));
+    var shared = std.atomic.Value(u8).init(@backingInt(utils.data.InputMode.normal));
     const senders = tbus.ThreadSenders{
         .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
         .shared_mode = &shared,
@@ -10456,7 +10616,7 @@ test "zeg server screen 滚轮上滚进入 SCROLL 模式" {
     // keys) and the shared mode the route thread reads follows along.
     try st.handle(.{ .mouse_event = .{ .client_id = 0, .event_kind = "press", .x = rect.x + 2, .y = rect.y + 3, .wheel_up = true } });
     try std.testing.expectEqual(utils.data.InputMode.scroll, st.mode);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(utils.data.InputMode.scroll)), shared.load(.monotonic));
+    try std.testing.expectEqual(@as(u8, @backingInt(utils.data.InputMode.scroll)), shared.load(.monotonic));
     try std.testing.expect(pane.scroll_offset > 0);
 
     // The status bar switches to the SCROLL menu.
@@ -10464,7 +10624,7 @@ test "zeg server screen 滚轮上滚进入 SCROLL 模式" {
 
     // Wheeling down does not open the menu from NORMAL …
     st.mode = .normal;
-    shared.store(@intFromEnum(utils.data.InputMode.normal), .monotonic);
+    shared.store(@backingInt(utils.data.InputMode.normal), .monotonic);
     try st.handle(.{ .mouse_event = .{ .client_id = 0, .event_kind = "press", .x = rect.x + 2, .y = rect.y + 3, .wheel_down = true } });
     try std.testing.expectEqual(utils.data.InputMode.normal, st.mode);
 
@@ -10484,7 +10644,7 @@ test "zeg server screen 空搜索文本确认时进入 SCROLL 而非 SEARCH" {
     defer screen_ch.deinit();
     var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
     defer server_ch.deinit();
-    var shared = std.atomic.Value(u8).init(@intFromEnum(utils.data.InputMode.normal));
+    var shared = std.atomic.Value(u8).init(@backingInt(utils.data.InputMode.normal));
     const senders = tbus.ThreadSenders{
         .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
         .shared_mode = &shared,
@@ -10501,7 +10661,7 @@ test "zeg server screen 空搜索文本确认时进入 SCROLL 而非 SEARCH" {
     try std.testing.expectEqual(utils.data.InputMode.scroll, st.mode);
     // The route thread's keybind lookup must follow, or `j`/`k` would be typed
     // into the pane instead of scrolling.
-    try std.testing.expectEqual(@as(u8, @intFromEnum(utils.data.InputMode.scroll)), shared.load(.monotonic));
+    try std.testing.expectEqual(@as(u8, @backingInt(utils.data.InputMode.scroll)), shared.load(.monotonic));
 
     // Whitespace only is still an empty query.
     st.mode = .enter_search;
@@ -10539,7 +10699,7 @@ test "zeg server screen detach 指令先回到 NORMAL 模式" {
     defer screen_ch.deinit();
     var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
     defer server_ch.deinit();
-    var shared = std.atomic.Value(u8).init(@intFromEnum(utils.data.InputMode.normal));
+    var shared = std.atomic.Value(u8).init(@backingInt(utils.data.InputMode.normal));
     const senders = tbus.ThreadSenders{
         .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
         .shared_mode = &shared,
@@ -10557,7 +10717,7 @@ test "zeg server screen detach 指令先回到 NORMAL 模式" {
     // The session survives the detach, so the mode the next attach resumes must
     // be NORMAL — not SESSION, where a plain `d` would detach again.
     try std.testing.expectEqual(utils.data.InputMode.normal, st.mode);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(utils.data.InputMode.normal)), shared.load(.monotonic));
+    try std.testing.expectEqual(@as(u8, @backingInt(utils.data.InputMode.normal)), shared.load(.monotonic));
 
     server_ch.close();
     while (server_ch.receive()) |msg| tbus.freeServerInstruction(std.testing.allocator, msg);
@@ -10573,7 +10733,7 @@ test "zeg server screen copy 模式起选后状态栏 v 提示为 Selecting" {
     defer server_ch.deinit();
     var pty_ch = tbus.Channel(PtyInstruction).init(std.testing.allocator);
     defer pty_ch.deinit();
-    var shared = std.atomic.Value(u8).init(@intFromEnum(utils.data.InputMode.normal));
+    var shared = std.atomic.Value(u8).init(@backingInt(utils.data.InputMode.normal));
     const senders = tbus.ThreadSenders{
         .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
         .to_pty = tbus.SenderWithContext(PtyInstruction).init(&pty_ch),
@@ -10628,7 +10788,7 @@ test "zeg server screen yank 后模式已同步到 route 且粘贴跳到底部" 
     defer server_ch.deinit();
     var pty_ch = tbus.Channel(PtyInstruction).init(std.testing.allocator);
     defer pty_ch.deinit();
-    var shared = std.atomic.Value(u8).init(@intFromEnum(utils.data.InputMode.normal));
+    var shared = std.atomic.Value(u8).init(@backingInt(utils.data.InputMode.normal));
     const senders = tbus.ThreadSenders{
         .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
         .to_pty = tbus.SenderWithContext(PtyInstruction).init(&pty_ch),
@@ -10647,12 +10807,12 @@ test "zeg server screen yank 后模式已同步到 route 且粘贴跳到底部" 
     // mode back to NORMAL — and that must reach the route thread, otherwise the
     // next Enter/Ctrl+v is still resolved as a COPY binding and gets swallowed.
     st.mode = .copy;
-    shared.store(@intFromEnum(utils.data.InputMode.copy), .monotonic);
+    shared.store(@backingInt(utils.data.InputMode.copy), .monotonic);
     pane.scrollUp(5);
     pane.copyCursorInit();
     try st.handle(.{ .copy_mode_yank = .{ .client_id = 0 } });
     try std.testing.expectEqual(utils.data.InputMode.normal, st.mode);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(utils.data.InputMode.normal)), shared.load(.monotonic));
+    try std.testing.expectEqual(@as(u8, @backingInt(utils.data.InputMode.normal)), shared.load(.monotonic));
     try std.testing.expect(pane.scroll_offset > 0);
 
     // Alt+v / Ctrl+v right after a yank jumps to the tail of the output (where
@@ -10794,6 +10954,20 @@ test "zeg server screen collectPaneText 包含内容并裁掉尾部空行" {
     defer buf.deinit(allocator);
     try collectPaneText(allocator, &grid, &buf);
     try std.testing.expectEqualStrings("hello\nworld\n", buf.items);
+}
+
+test "zeg server screen 客户端下载提示写入状态栏" {
+    const tbus = @import("thread_bus.zig");
+    var ch = tbus.Channel(ScreenInstruction).init(std.testing.allocator);
+    defer ch.deinit();
+    var st = ScreenThread.init(std.testing.allocator, Bus(ScreenInstruction).init(&ch, .{}), "test");
+    defer st.deinit();
+    try st.tab_manager.newTabWithPane(80, 10, "");
+
+    const text = try st.allocator.dupe(u8, " Download saved: /tmp/report.log ");
+    try st.handle(.{ .show_status_hint = .{ .text = text, .duration_ms = 6000 } });
+    try std.testing.expect(st.status_hint != null);
+    try std.testing.expectEqualStrings(" Download saved: /tmp/report.log ", st.status_hint.?);
 }
 
 test "zeg server screen 导出当前 pane 内容到文件并显示提示" {
@@ -11644,7 +11818,7 @@ test "zeg server screen link hit-test finds http link" {
         .content_y = 0,
     };
     const hit = linkHitForPane(&pane, info) orelse return error.TestExpectedNonNull;
-    const row = pane.grid.rowAtCombined(hit.row).?;
+    const row = pane.grid.rowAtCombined(hit.line_start_row).?;
     const text = try link_detector.spanText(alloc, row.chars.items, hit.span);
     defer alloc.free(text);
     try std.testing.expectEqualStrings("https://example.com/x?y=1", text);
@@ -11660,6 +11834,8 @@ test "zeg server screen link hit-test finds http link" {
 
 test "zeg server screen link style underlines and hovers" {
     const alloc = std.testing.allocator;
+    var pane = try TerminalPane.init(alloc, 3, 80, 24);
+    defer pane.deinit();
     var cells: [64]TerminalCharacter = undefined;
     const text = "go https://a.io now";
     for (text, 0..) |c, i| cells[i] = .{ .character = c, .width = 1 };
@@ -11667,18 +11843,85 @@ test "zeg server screen link style underlines and hovers" {
     var spans: [link_detector.max_spans_per_row]link_detector.Span = undefined;
     const found = link_detector.scan(cells[0..text.len], &spans);
     try std.testing.expectEqual(@as(usize, 1), found.len);
-    const hovered: LinkHit = .{ .pane_id = 3, .row = 4, .span = found[0] };
+    const hovered: LinkHit = .{ .pane_id = 3, .line_start_row = 4, .span = found[0] };
 
-    const styled = (try linkStyledRow(alloc, 3, 4, cells[0..text.len], hovered)) orelse return error.TestExpectedNonNull;
+    const styled = (try linkStyledRow(alloc, &pane, 4, cells[0..text.len], hovered)) orelse return error.TestExpectedNonNull;
     defer alloc.free(styled);
     try std.testing.expect(styled[found[0].start].styles.underline != null);
     try std.testing.expect(styled[found[0].start].styles.reverse != null);
     try std.testing.expect(styled[0].styles.underline == null);
 
-    const unhovered = (try linkStyledRow(alloc, 3, 5, cells[0..text.len], hovered)) orelse return error.TestExpectedNonNull;
+    const unhovered = (try linkStyledRow(alloc, &pane, 5, cells[0..text.len], hovered)) orelse return error.TestExpectedNonNull;
     defer alloc.free(unhovered);
     try std.testing.expect(unhovered[found[0].start].styles.underline != null);
     try std.testing.expect(unhovered[found[0].start].styles.reverse == null);
+}
+
+test "zeg server screen link spans soft-wrapped rows" {
+    const alloc = std.testing.allocator;
+    var pane = try TerminalPane.init(alloc, 9, 10, 6);
+    defer pane.deinit();
+    pane.processBytes("https://example.com/long");
+
+    // The 24-char URL wraps over three rows; only the first starts a logical line.
+    try std.testing.expect(pane.grid.viewport.items.len >= 3);
+    try std.testing.expect(pane.grid.viewport.items[1].is_canonical == false);
+    try std.testing.expect(pane.grid.viewport.items[2].is_canonical == false);
+
+    const info: PaneAtScreenPos = .{
+        .rect = .{ .pane = .{ .terminal = &pane }, .x = 0, .y = 0, .cols = 10, .rows = 6, .borderless = true },
+        .has_frame = false,
+        .content_x = 3,
+        .content_y = 1,
+    };
+    const hit = linkHitForPane(&pane, info) orelse return error.TestExpectedNonNull;
+    try std.testing.expectEqual(@as(usize, 0), hit.line_start_row);
+    const text = try linkTextForHit(alloc, &pane, hit);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("https://example.com/long", text);
+
+    // Clicking a later wrapped row resolves to the same full URL.
+    var later = info;
+    later.content_y = 2;
+    later.content_x = 1;
+    const hit2 = linkHitForPane(&pane, later) orelse return error.TestExpectedNonNull;
+    try std.testing.expectEqual(hit.line_start_row, hit2.line_start_row);
+    try std.testing.expectEqual(hit.span.start, hit2.span.start);
+    try std.testing.expectEqual(hit.span.end, hit2.span.end);
+
+    // Every row of the logical line is highlighted (and hovers) together.
+    for (0..3) |row_idx| {
+        const row = pane.grid.rowAtCombined(row_idx).?;
+        const cells = row.chars.items[0..@min(row.chars.items.len, pane.grid.cols)];
+        const styled = (try linkStyledRow(alloc, &pane, row_idx, cells, hit)) orelse return error.TestExpectedNonNull;
+        defer alloc.free(styled);
+        try std.testing.expect(styled.len > 0);
+        for (styled) |ch| {
+            try std.testing.expect(ch.styles.underline != null);
+            try std.testing.expect(ch.styles.foreground != null);
+            try std.testing.expect(ch.styles.reverse != null);
+            try std.testing.expect(ch.styles.bold != null);
+        }
+    }
+
+    // A hard newline still ends the link; the next canonical row is not joined.
+    var plain = try TerminalPane.init(alloc, 10, 40, 4);
+    defer plain.deinit();
+    plain.processBytes("https://example.com/a\nmore");
+    try std.testing.expect(plain.grid.viewport.items[1].is_canonical);
+    var probe: PaneAtScreenPos = .{
+        .rect = .{ .pane = .{ .terminal = &plain }, .x = 0, .y = 0, .cols = 40, .rows = 4, .borderless = true },
+        .has_frame = false,
+        .content_x = 1,
+        .content_y = 1,
+    };
+    try std.testing.expect(linkHitForPane(&plain, probe) == null);
+    probe.content_y = 0;
+    probe.content_x = 9;
+    const hit3 = linkHitForPane(&plain, probe) orelse return error.TestExpectedNonNull;
+    const text3 = try linkTextForHit(alloc, &plain, hit3);
+    defer alloc.free(text3);
+    try std.testing.expectEqualStrings("https://example.com/a", text3);
 }
 
 test "zeg server screen web 客户端 resize 总是请求整屏重绘" {
@@ -11789,7 +12032,7 @@ test "zeg server screen 全屏时按全屏尺寸通知 PTY" {
     defer server_ch.deinit();
     var pty_ch = tbus.Channel(PtyInstruction).init(std.testing.allocator);
     defer pty_ch.deinit();
-    var shared = std.atomic.Value(u8).init(@intFromEnum(utils.data.InputMode.normal));
+    var shared = std.atomic.Value(u8).init(@backingInt(utils.data.InputMode.normal));
     const senders = tbus.ThreadSenders{
         .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
         .to_pty = tbus.SenderWithContext(PtyInstruction).init(&pty_ch),

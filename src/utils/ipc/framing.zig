@@ -8,7 +8,6 @@
 /// is total_length - 4 bytes.
 ///
 /// Both ClientToServerMsg and ServerToClientMsg are serialised this way.
-
 const std = @import("std");
 const data = @import("../data.zig");
 const client_to_server = @import("client_to_server.zig");
@@ -152,6 +151,19 @@ test "zeg utils ipc framing ClientToServerMsg terminal_resize round-trip" {
     try std.testing.expectEqual(@as(u32, 80), decoded.terminal_resize.new_size.cols);
 }
 
+test "zeg utils ipc framing ClientToServerMsg show_status_hint round-trip" {
+    const msg = ClientToServerMsg{ .show_status_hint = .{
+        .text = " Download saved: /tmp/report.log ",
+        .duration_ms = 6000,
+    } };
+    const buf = try encodeClientToServerMsg(std.testing.allocator, msg);
+    defer std.testing.allocator.free(buf);
+    const decoded = try decodeClientToServerMsg(std.testing.allocator, buf[4..]);
+    try std.testing.expect(decoded == .show_status_hint);
+    try std.testing.expectEqualStrings(" Download saved: /tmp/report.log ", decoded.show_status_hint.text);
+    try std.testing.expectEqual(@as(u32, 6000), decoded.show_status_hint.duration_ms);
+}
+
 test "zeg utils ipc framing ClientToServerMsg kill_session round-trip" {
     const msg = ClientToServerMsg{ .kill_session = .{} };
     const buf = try encodeClientToServerMsg(std.testing.allocator, msg);
@@ -218,7 +230,6 @@ test "zeg utils ipc framing JSON length matches payload" {
     const len = std.mem.readInt(u32, buf[0..4], .little);
     try std.testing.expectEqual(@as(usize, @intCast(len - 4)), buf.len - 4);
 }
-
 
 test "zeg utils ipc framing web key json integer modifier mask" {
     // Shape produced by the web terminal page (key_modifiers is an integer

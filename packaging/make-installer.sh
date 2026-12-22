@@ -15,13 +15,6 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 cd "$REPO_DIR"
 
-VERSION=$(sed -n 's/^pub const VERSION: \[\]const u8 = "\(.*\)";/\1/p' \
-    src/utils/consts.zig | head -n 1)
-[ -n "$VERSION" ] || {
-    echo "error: could not read VERSION from src/utils/consts.zig" >&2
-    exit 1
-}
-
 DEFAULT_REPO=${ZEG_DEFAULT_REPO:-}
 DEFAULT_BASE_URL=${ZEG_DEFAULT_BASE_URL:-}
 case "$DEFAULT_REPO" in
@@ -34,7 +27,6 @@ esac
 mkdir -p dist
 out=dist/zeg-install.sh
 sed \
-    -e "s/^DEFAULT_VERSION=.*/DEFAULT_VERSION=\"$VERSION\"/" \
     -e "s|^DEFAULT_REPO=.*|DEFAULT_REPO=\"$DEFAULT_REPO\"|" \
     ${DEFAULT_BASE_URL:+-e "s|^DEFAULT_BASE_URL=.*|DEFAULT_BASE_URL=\"$DEFAULT_BASE_URL\"|"} \
     packaging/install.sh >"$out"

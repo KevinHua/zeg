@@ -1,6 +1,6 @@
 # Link detection and opening
 
-> Last updated: 2026-10-30
+> Last updated: 2026-12-22
 
 zeg detects HTTP/HTTPS URLs, `mailto:` links, and bare email addresses in
 terminal output. Hovering highlights them; left-clicking opens them according
@@ -9,7 +9,7 @@ handling, and configuring `ZEG_OPEN_URL_COMMAND`.
 
 Related code:
 
-- `zeg/src/server/panes/link_detector.zig` — line-by-line URL/email scanning
+- `zeg/src/server/panes/link_detector.zig` — URL/email scanning across physical rows and soft-wrapped logical lines
 - `zeg/src/server/screen.zig` — highlight rendering, hit testing, click routing
 - `zeg/src/server/background_jobs.zig` — platform opener / custom command
 - `zeg-web-gateway/src/assets/index.html` — Web client `open_url` handling
@@ -34,8 +34,9 @@ Behavior:
 - A trailing period on an email address is not included.
 - If an application enables mouse reporting, clicks still go to the
   application and are not stolen by links.
-- Detection is **per physical line**: a long URL wrapped across lines is only
-  recognized on the line containing the scheme.
+- Detection follows **soft-wrapped logical lines**: a URL wrapped onto the next
+  terminal row by auto-wrap is highlighted and opened as one link. A hard
+  newline still ends the link.
 
 > Link detection is a native host feature and does not require loading the
 > `link` plugin. If the `link` plugin is loaded, it only calls the host's
@@ -264,9 +265,8 @@ requires Remote Login on the Mac and name resolution/reachability for
   targets such as `file:` or `javascript:`.
 - A Web client's `window.open` may be blocked by the browser's popup policy;
   the page then falls back to opening in the current tab.
-- Detection is per physical line; a wrapped long URL is not joined. Select from
-  outside the link if needed, or use the Web client's native browser link
-  handling.
+- Only terminal soft-wrap (automatic line wrapping) is joined. A URL split by
+  an explicit newline is not joined.
 
 ---
 
@@ -280,5 +280,5 @@ requires Remote Login on the Mac and name resolution/reachability for
 | Remote curl times out / connection refused | Is the local opener running? Did SSH include `-R 17890:127.0.0.1:17890`? |
 | Nothing opens on the Mac | Run `zeg-open-url --url 'https://example.com'` manually; inspect curl's exit code and the local script's logs |
 | HTTP 400 | The URL scheme is not http/https/mailto, or the URL parameter was not encoded correctly |
-| Clicking does nothing | Does the terminal application enable mouse reporting? Is the link wrapped across lines? |
+| Clicking does nothing | Does the terminal application enable mouse reporting? Is the URL split by an explicit newline? |
 | A Web click does not open a new tab | Browser popup blocking; the page falls back to the current tab, or allow popups for the site |

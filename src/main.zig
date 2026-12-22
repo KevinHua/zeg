@@ -351,7 +351,16 @@ const CliOptions = struct {
         help_command: []const u8,
         version,
         list_sessions: ListSessionsArgs,
-        attach: struct { session: ?[]const u8, create: bool },
+        attach: struct {
+            session: ?[]const u8,
+            create: bool,
+            /// Remote share URL (`zeg attach <url>` / `--url`).
+            url: ?[]const u8 = null,
+            token: ?[]const u8 = null,
+            ca_cert: ?[]const u8 = null,
+            insecure: bool = false,
+            trust_remote: bool = false,
+        },
         kill_session: ?[]const u8,
         delete_session: struct { target: ?[]const u8, force: bool },
         kill_all_sessions: bool,
@@ -835,6 +844,15 @@ fn runWebSessionChannel(alloc: std.mem.Allocator, exe_name: []const u8, opts: Cl
         else
             localBase(alloc, opts, a);
         defer if (base) |b| alloc.free(b);
+        // Without a tunnel the printed link only works if a local gateway is
+        // actually listening; `--up` itself never starts the gateway.
+        var local_gw_port: u16 = 0;
+        const local_gateway_up = if (!tunnel_live) blk: {
+            var gw_cfg = resolveWebGatewayDefaults(alloc, opts);
+            defer gw_cfg.deinit(alloc);
+            local_gw_port = a.web_port orelse gw_cfg.port orelse DEFAULT_WEB_GATEWAY_PORT;
+            break :blk tcpPortOpen("127.0.0.1", local_gw_port);
+        } else true;
 
         const page_url: ?[]u8 = if (base) |b| utils.web_url.pageUrl(alloc, b, session, token) catch null else null;
         defer if (page_url) |u| alloc.free(u);
@@ -848,11 +866,19 @@ fn runWebSessionChannel(alloc: std.mem.Allocator, exe_name: []const u8, opts: Cl
         if (page_url) |u| std.debug.print("  page: {s}\n", .{u});
         if (ws_url) |u| std.debug.print("  ws:   {s}\n", .{u});
         if (!tunnel_live) {
-            std.debug.print(
-                "  this link works on this machine now; from the portal it works\n" ++
-                    "  once the tunnel is up: zeg web --login\n",
-                .{},
-            );
+            if (local_gateway_up) {
+                std.debug.print(
+                    "  this link works on this machine now; from the portal it works\n" ++
+                        "  once the tunnel is up: zeg web --login\n",
+                    .{},
+                );
+            } else {
+                std.debug.print(
+                    "  the local web gateway is not running yet; the link works once\n" ++
+                        "  you start it: zeg web --serve --ip 127.0.0.1 --port {d}\n",
+                    .{local_gw_port},
+                );
+            }
         }
         nudgeTunnelSupervisor(alloc);
         return;
@@ -1008,6 +1034,10 @@ const WebGatewayDefaults = struct {
     ip: ?[]u8 = null,
     port: ?u16 = null,
     public_url: ?[]u8 = null,
+    /// True when `public_url` was derived from the kept login credential
+    /// rather than configured by the user. Status only advertises it while a
+    /// tunnel is actually connected, matching `--up` after `--logout`.
+    public_from_credential: bool = false,
     auth_key_file: ?[]u8 = null,
     require_signed_auth: ?bool = null,
     trusted_proxy_cidrs: ?[]u8 = null,
@@ -1062,6 +1092,7 @@ fn resolveWebGatewayDefaults(allocator: std.mem.Allocator, opts: CliOptions) Web
         // Custom `--key-file` lives on the web subcommand; the default key is
         // what an ordinary `zeg web --login` wrote next to the credential.
         out.public_url = server_root.web.credentialPublicUrl(allocator, null);
+        out.public_from_credential = out.public_url != null;
     }
     if (rt.web_auth_key_file) |p| out.auth_key_file = allocator.dupe(u8, p) catch null;
     out.require_signed_auth = rt.web_auth_require_signed;
@@ -1210,77 +1241,298 @@ fn readSecretFromStdin(alloc: std.mem.Allocator) ![]u8 {
     return alloc.dupe(u8, std.mem.trim(u8, buf.items, " \t\r\n"));
 }
 
-/// Stop this machine's daemonized web processes (used by `--logout`).
-///
-/// `--serve` and `--login` daemonize by default, so there must be a way to
-/// disconnect without hunting for a PID: the gateway records its PID in
-/// `gateway.state`, the `--login` supervisor in `frp/login.pid`.
-fn stopDaemons(alloc: std.mem.Allocator, dry_run: bool, quiet: bool) usize {
-    _ = alloc;
-    const Cx = struct {
-        extern "c" fn kill(pid: i32, sig: i32) i32;
-        extern "c" fn usleep(usec: u32) c_int;
+/// Resolve the tunnel config path used by `--login` and by `--up`/`--logout`
+/// liveness checks (`--frp-config` > `<config dir>/frpc.toml`).
+fn resolveFrpcConfigPath(allocator: std.mem.Allocator, opts: CliOptions, a: CliSubArgs) ?[]u8 {
+    if (a.frp_config) |p| return allocator.dupe(u8, p) catch null;
+    const config_path = resolveConfigPath(allocator, opts) orelse return null;
+    defer allocator.free(config_path);
+    return std.fmt.allocPrint(allocator, "{s}/frpc.toml", .{std.fs.path.dirname(config_path) orelse "."}) catch null;
+}
+
+const WebProcKind = enum { login, gateway, frpc };
+
+const WebProcTarget = struct {
+    pid: u32,
+    kind: WebProcKind,
+};
+
+const ManagedProcs = struct {
+    allocator: std.mem.Allocator,
+    login: std.ArrayList(u32) = .empty,
+    gateway: std.ArrayList(u32) = .empty,
+    frpc: std.ArrayList(u32) = .empty,
+
+    fn deinit(self: *ManagedProcs) void {
+        self.login.deinit(self.allocator);
+        self.gateway.deinit(self.allocator);
+        self.frpc.deinit(self.allocator);
+    }
+};
+
+fn addWebProcTarget(
+    allocator: std.mem.Allocator,
+    targets: *std.ArrayList(WebProcTarget),
+    pid: u32,
+    kind: WebProcKind,
+) void {
+    if (pid == 0) return;
+    for (targets.items) |t| {
+        if (t.pid == pid) return;
+    }
+    targets.append(allocator, .{ .pid = pid, .kind = kind }) catch {};
+}
+
+fn readProcFile(allocator: std.mem.Allocator, path: []const u8, max_len: usize) ?[]u8 {
+    const z = allocator.dupeSentinel(u8, path, 0) catch return null;
+    defer allocator.free(z);
+    const fd = C.open(z.ptr, 0, 0);
+    if (fd < 0) return null;
+    defer _ = C.close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (out.items.len < max_len) {
+        const n = C.read(fd, &buf, buf.len);
+        if (n <= 0) break;
+        const got: usize = @intCast(n);
+        const take = @min(got, max_len - out.items.len);
+        out.appendSlice(allocator, buf[0..take]) catch {
+            out.deinit(allocator);
+            return null;
+        };
+        if (take < got) break;
+    }
+    return out.toOwnedSlice(allocator) catch {
+        out.deinit(allocator);
+        return null;
     };
-    const a = std.heap.page_allocator;
+}
 
-    // SIGTERM, then SIGKILL if it does not leave within ~3 s (a daemon stuck
-    // in a blocking read must not require manual `kill -9`).
-    const Stop = struct {
-        fn one(pid: u32) void {
-            _ = Cx.kill(@intCast(pid), SIGTERM);
-            var waited: usize = 0;
-            while (waited < 3000) : (waited += 100) {
-                _ = Cx.usleep(100_000);
-                if (Cx.kill(@intCast(pid), 0) != 0) return;
+fn cmdlineHasArg(cmdline: []const u8, needle: []const u8) bool {
+    var it = std.mem.splitScalar(u8, cmdline, 0);
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, needle)) return true;
+    }
+    return false;
+}
+
+fn cmdlineFrpcConfig(cmdline: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, cmdline, 0);
+    _ = it.next(); // argv[0]
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "-c")) return it.next();
+    }
+    return null;
+}
+
+fn procEnvValue(environ: []const u8, key: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, environ, 0);
+    while (it.next()) |entry| {
+        if (entry.len <= key.len or entry[key.len] != '=') continue;
+        if (std.mem.eql(u8, entry[0..key.len], key)) return entry[key.len + 1 ..];
+    }
+    return null;
+}
+
+fn envFrpDirAlloc(allocator: std.mem.Allocator, environ: []const u8) ?[]u8 {
+    if (procEnvValue(environ, "XDG_DATA_HOME")) |xdg| {
+        if (xdg.len > 0) return std.fmt.allocPrint(allocator, "{s}/zeg/frp", .{xdg}) catch null;
+    }
+    if (procEnvValue(environ, "HOME")) |home| {
+        if (home.len > 0) return std.fmt.allocPrint(allocator, "{s}/.local/share/zeg/frp", .{home}) catch null;
+    }
+    return null;
+}
+
+fn currentFrpDirAlloc(allocator: std.mem.Allocator) ?[]u8 {
+    const cred = utils.frp.defaultCredentialPath(allocator) catch return null;
+    defer allocator.free(cred);
+    const dir = std.fs.path.dirname(cred) orelse return null;
+    return allocator.dupe(u8, dir) catch null;
+}
+
+/// Find live `zeg web --login` / `zeg web --serve` / `frpc` processes that
+/// belong to this user and this data directory. PID files alone can be lost
+/// (older versions or a second supervisor overwriting `login.pid`), and then
+/// `--logout` would leave a tunnel or gateway running.
+fn scanManagedProcesses(allocator: std.mem.Allocator, frpc_config_path: ?[]const u8) ManagedProcs {
+    var out = ManagedProcs{ .allocator = allocator };
+    if (builtin.os.tag != .linux) return out;
+    const frp_dir = currentFrpDirAlloc(allocator) orelse return out;
+    defer allocator.free(frp_dir);
+
+    const dir = std.c.opendir("/proc") orelse return out;
+    defer _ = std.c.closedir(dir);
+    const self_pid: u32 = @intCast(C.getpid());
+
+    while (std.c.readdir(dir)) |entry| {
+        const name_ptr: [*:0]const u8 = @ptrCast(&entry.name);
+        const name = std.mem.sliceTo(name_ptr, 0);
+        const pid = std.fmt.parseInt(u32, name, 10) catch continue;
+        if (pid == self_pid) continue;
+
+        const cmdline_path = std.fmt.allocPrint(allocator, "/proc/{d}/cmdline", .{pid}) catch continue;
+        defer allocator.free(cmdline_path);
+        const cmdline = readProcFile(allocator, cmdline_path, 128 * 1024) orelse continue;
+        defer allocator.free(cmdline);
+        if (cmdline.len == 0) continue;
+
+        const first_end = std.mem.indexOfScalar(u8, cmdline, 0) orelse cmdline.len;
+        const argv0 = cmdline[0..first_end];
+        const base = std.fs.path.basename(argv0);
+        const maybe_zeg = std.mem.eql(u8, base, "zeg");
+        const maybe_frpc = std.mem.startsWith(u8, base, "frpc");
+        if (!maybe_zeg and !maybe_frpc) continue;
+
+        const env_path = std.fmt.allocPrint(allocator, "/proc/{d}/environ", .{pid}) catch continue;
+        defer allocator.free(env_path);
+        const environ = readProcFile(allocator, env_path, 256 * 1024) orelse continue;
+        defer allocator.free(environ);
+        const proc_frp_dir = envFrpDirAlloc(allocator, environ) orelse continue;
+        defer allocator.free(proc_frp_dir);
+        if (!std.mem.eql(u8, proc_frp_dir, frp_dir)) continue;
+
+        if (maybe_zeg) {
+            if (!cmdlineHasArg(cmdline, "web")) continue;
+            if (cmdlineHasArg(cmdline, "--login")) {
+                out.login.append(allocator, pid) catch {};
+            } else if (cmdlineHasArg(cmdline, "--serve") or cmdlineHasArg(cmdline, "--gateway")) {
+                out.gateway.append(allocator, pid) catch {};
             }
-            _ = Cx.kill(@intCast(pid), 9);
-        }
-    }.one;
-
-    var targets: usize = 0;
-
-    // 1) the `--login` supervisor (stops the frpc and gateway it started).
-    if (utils.frp.readLoginPid(a)) |pid| {
-        targets += 1;
-        if (dry_run) {
-            std.debug.print("zeg web: would stop `zeg web --login` (pid {d})\n", .{pid});
         } else {
-            std.debug.print("zeg web: stopping `zeg web --login` (pid {d})\n", .{pid});
-            Stop(pid);
+            const cfg = cmdlineFrpcConfig(cmdline) orelse continue;
+            const ours = blk: {
+                if (frpc_config_path) |cfg_path| {
+                    if (std.mem.eql(u8, cfg, cfg_path)) break :blk true;
+                }
+                if (std.mem.startsWith(u8, cfg, "/proc/self/fd/") or
+                    std.mem.startsWith(u8, cfg, "/dev/fd/"))
+                {
+                    break :blk true;
+                }
+                break :blk false;
+            };
+            if (ours) out.frpc.append(allocator, pid) catch {};
         }
     }
+    return out;
+}
 
-    // 2) a standalone daemonized gateway.
-    if (server_root.web.readGatewayState(a)) |st| {
+fn removeStaleGatewayState(allocator: std.mem.Allocator) void {
+    const still_alive = blk: {
+        if (server_root.web.readGatewayState(allocator)) |st| {
+            defer {
+                allocator.free(st.ip);
+                if (st.public_url) |p| allocator.free(p);
+            }
+            if (st.pid) |pid| break :blk C.kill(@intCast(pid), 0) == 0;
+        }
+        break :blk false;
+    };
+    if (still_alive) return;
+    const cache_dir = utils.home.findDefaultCacheDir(allocator) orelse return;
+    defer allocator.free(cache_dir);
+    const path = std.fmt.allocPrint(allocator, "{s}/gateway.state", .{cache_dir}) catch return;
+    defer allocator.free(path);
+    const z = allocator.dupeSentinel(u8, path, 0) catch return;
+    defer allocator.free(z);
+    _ = C.unlink(z.ptr);
+}
+
+fn webProcLabel(kind: WebProcKind) []const u8 {
+    return switch (kind) {
+        .login => "`zeg web --login`",
+        .gateway => "web gateway",
+        .frpc => "tunnel client",
+    };
+}
+
+/// Stop this machine's daemonized web processes (used by `--logout`, and
+/// before a new `--login` replaces an existing supervisor). PID files are the
+/// primary source, augmented by a `/proc` scan so orphaned supervisors,
+/// gateways and frpc clients from older versions or a lost pid file cannot
+/// keep the public URL alive after logout.
+fn stopDaemons(
+    alloc: std.mem.Allocator,
+    opts: CliOptions,
+    a: CliSubArgs,
+    dry_run: bool,
+    quiet: bool,
+) usize {
+    var targets: std.ArrayList(WebProcTarget) = .empty;
+    defer targets.deinit(alloc);
+
+    const frpc_path = resolveFrpcConfigPath(alloc, opts, a);
+    defer if (frpc_path) |p| alloc.free(p);
+
+    var procs = scanManagedProcesses(alloc, frpc_path);
+    defer procs.deinit();
+
+    if (utils.frp.readLoginPid(alloc)) |pid| addWebProcTarget(alloc, &targets, pid, .login);
+    for (procs.login.items) |pid| addWebProcTarget(alloc, &targets, pid, .login);
+
+    if (utils.frp.readFrpcPid(alloc)) |pid| addWebProcTarget(alloc, &targets, pid, .frpc);
+    for (procs.frpc.items) |pid| addWebProcTarget(alloc, &targets, pid, .frpc);
+
+    if (server_root.web.readGatewayState(alloc)) |st| {
         defer {
-            a.free(st.ip);
-            if (st.public_url) |p| a.free(p);
+            alloc.free(st.ip);
+            if (st.public_url) |p| alloc.free(p);
         }
-        if (st.pid) |pid| {
-            targets += 1;
-            if (dry_run) {
-                std.debug.print("zeg web: would stop the gateway on {s}:{d} (pid {d})\n", .{ st.ip, st.port, pid });
-            } else {
-                std.debug.print("zeg web: stopping the gateway on {s}:{d} (pid {d})\n", .{ st.ip, st.port, pid });
-                Stop(pid);
-            }
-        } else {
-            std.debug.print(
-                "zeg web: the gateway on {s}:{d} has no recorded pid (older zeg); stop it manually\n",
-                .{ st.ip, st.port },
-            );
-        }
+        if (st.pid) |pid| addWebProcTarget(alloc, &targets, pid, .gateway);
     }
+    for (procs.gateway.items) |pid| addWebProcTarget(alloc, &targets, pid, .gateway);
 
-    if (targets == 0) {
-        if (!quiet) std.debug.print("zeg web: nothing running (no daemonized gateway or `--login`)\n", .{});
+    if (targets.items.len == 0) {
+        if (!quiet and !dry_run) std.debug.print("zeg web: nothing running (no daemonized gateway or `--login`)\n", .{});
+        if (!dry_run) removeStaleGatewayState(alloc);
         return 0;
     }
-    if (!dry_run) {
-        utils.frp.clearLoginPid(a);
-        std.debug.print("zeg web: stopped {d} process(es)\n", .{targets});
+
+    for (targets.items) |t| {
+        if (dry_run) {
+            std.debug.print("zeg web: would stop {s} (pid {d})\n", .{ webProcLabel(t.kind), t.pid });
+        } else {
+            std.debug.print("zeg web: stopping {s} (pid {d})\n", .{ webProcLabel(t.kind), t.pid });
+        }
     }
-    return targets;
+
+    if (dry_run) {
+        std.debug.print("zeg web: would stop {d} process(es)\n", .{targets.items.len});
+        return targets.items.len;
+    }
+
+    // Signal the whole set together; a supervisor also tears down its own
+    // children, so the extra targets are idempotent. Give cooperative exit up
+    // to 3 s, then SIGKILL anything still alive.
+    for (targets.items) |t| {
+        if (C.kill(@intCast(t.pid), 0) == 0) _ = C.kill(@intCast(t.pid), SIGTERM);
+    }
+    var waited: usize = 0;
+    while (waited < 3000) : (waited += 100) {
+        var any_alive = false;
+        for (targets.items) |t| {
+            if (C.kill(@intCast(t.pid), 0) == 0) {
+                any_alive = true;
+                break;
+            }
+        }
+        if (!any_alive) break;
+        _ = C.usleep(100_000);
+    }
+    for (targets.items) |t| {
+        if (C.kill(@intCast(t.pid), 0) == 0) _ = C.kill(@intCast(t.pid), SIGKILL);
+    }
+
+    for (targets.items) |t| switch (t.kind) {
+        .login => utils.frp.clearLoginPidIf(alloc, t.pid),
+        .frpc => utils.frp.clearFrpcPidIf(alloc, t.pid),
+        .gateway => {},
+    };
+    removeStaleGatewayState(alloc);
+
+    std.debug.print("zeg web: stopped {d} process(es)\n", .{targets.items.len});
+    return targets.items.len;
 }
 
 /// `zeg web --logout [--credential <PATH>] [--frp-config <PATH>] [--forget] [--dry-run]`
@@ -1314,7 +1566,8 @@ fn runWebLogout(alloc: std.mem.Allocator, opts: CliOptions, a: CliSubArgs) !void
 
     if (a.dry_run) {
         std.debug.print("zeg web: logout (dry run) — nothing was changed\n", .{});
-        std.debug.print("  would stop the tunnel and the web gateway and {s}\n", .{
+        _ = stopDaemons(alloc, opts, a, true, true);
+        std.debug.print("  would {s}\n", .{
             if (a.logout_forget)
                 "delete the saved login (the next --login asks for a token)"
             else
@@ -1341,7 +1594,7 @@ fn runWebLogout(alloc: std.mem.Allocator, opts: CliOptions, a: CliSubArgs) !void
         }
     };
 
-    const stopped = stopDaemons(alloc, false, true);
+    const stopped = stopDaemons(alloc, opts, a, false, true);
     if (stopped == 0) {
         std.debug.print("zeg web: already offline — nothing was running\n", .{});
     } else {
@@ -1422,12 +1675,12 @@ fn superviseTunnel(
     defer if (desired_frp) |*d| d.deinit(alloc);
     var applied_frp_sig: ?[]u8 = null;
     defer if (applied_frp_sig) |s| alloc.free(s);
-    defer stopFrpc(io, &gateway_child);
+    defer stopFrpc(alloc, io, &gateway_child);
     // True when the tunnel client was already running before this command (for
     // example a systemd unit, or another `zeg web --login`): then we neither
     // spawn a duplicate nor stop it on exit.
     var frpc_external = utils.frp.frpcRunning(alloc, frpc_path);
-    defer stopFrpc(io, &frpc);
+    defer stopFrpc(alloc, io, &frpc);
     if (frpc_external) {
         std.debug.print("  tunnel client already running\n", .{});
     }
@@ -1473,7 +1726,7 @@ fn superviseTunnel(
         }
 
         if (!tunnel_desired) {
-            stopFrpc(io, &frpc);
+            stopFrpc(alloc, io, &frpc);
         } else if (!a.login_no_frpc and frpc == null and !frpc_external) {
             spawnFrpc(alloc, io, frpc_path, key_path, cred.user, cred.frpc_bin, &frpc) catch |err| {
                 std.debug.print("zeg web: cannot start the tunnel client ({s})\n", .{@errorName(err)});
@@ -1756,8 +2009,10 @@ fn spawnFrpc(
     slot: *?std.process.Child,
 ) !void {
     if (slot.*) |*child| {
+        const old_pid: ?u32 = if (child.id) |id| @intCast(id) else null;
         child.kill(io); // idempotent: no-op when the child already exited
         slot.* = null;
+        if (old_pid) |pid| utils.frp.clearFrpcPidIf(alloc, pid);
     }
     const frpc_bin = utils.frp.findInstalledBin(alloc, io, frpc_bin_hint) catch |err| switch (err) {
         // findInstalledBin already explained that the binary is too old.
@@ -1804,6 +2059,7 @@ fn spawnFrpc(
         .stdout = .ignore,
         .stderr = .ignore,
     });
+    if (slot.*.?.id) |id| utils.frp.writeFrpcPid(alloc, @intCast(id));
     std.debug.print("  tunnel client started\n", .{});
     if (secret.cleanup) |p| {
         // frpc loads the config synchronously at startup; give it enough time
@@ -1813,12 +2069,14 @@ fn spawnFrpc(
     }
 }
 
-fn stopFrpc(io: std.Io, slot: *?std.process.Child) void {
+fn stopFrpc(alloc: std.mem.Allocator, io: std.Io, slot: *?std.process.Child) void {
     if (slot.*) |*child| {
+        const pid: ?u32 = if (child.id) |id| @intCast(id) else null;
         // `kill` reaps the child (`Child.id` becomes null); a following `wait`
         // would trip its `assert(child.id != null)`.
         child.kill(io);
         slot.* = null;
+        if (pid) |p| utils.frp.clearFrpcPidIf(alloc, p);
         std.debug.print("  tunnel client stopped\n", .{});
     }
 }
@@ -1883,12 +2141,8 @@ fn frpSignature(
 /// it on purpose.
 fn tunnelConnected(alloc: std.mem.Allocator, opts: CliOptions, a: CliSubArgs) bool {
     if (utils.frp.readLoginPid(alloc) != null) return true;
-    const config_path = resolveConfigPath(alloc, opts) orelse return false;
-    defer alloc.free(config_path);
-    const frpc_path = if (a.frp_config) |p|
-        alloc.dupe(u8, p) catch return false
-    else
-        std.fmt.allocPrint(alloc, "{s}/frpc.toml", .{std.fs.path.dirname(config_path) orelse "."}) catch return false;
+    if (utils.frp.readFrpcPid(alloc) != null) return true;
+    const frpc_path = resolveFrpcConfigPath(alloc, opts, a) orelse return false;
     defer alloc.free(frpc_path);
     return utils.frp.frpcRunning(alloc, frpc_path);
 }
@@ -2027,7 +2281,7 @@ fn syncTunnelConfig(
         // Stop our child so the reconcile below starts it with the new config.
         // An frpc we do not own (systemd, another `zeg web`) is only reported.
         if (frpc.* != null) {
-            stopFrpc(io, frpc);
+            stopFrpc(alloc, io, frpc);
         } else if (frpc_external.*) {
             std.debug.print("  the tunnel client is managed elsewhere; restart it to use the new address\n", .{});
         }
@@ -2292,6 +2546,11 @@ fn runWebLogin(alloc: std.mem.Allocator, opts: CliOptions, a: CliSubArgs) !void 
     };
     defer installed.deinit(alloc);
 
+    // A re-login replaces the existing supervisor instead of starting a second
+    // one: `login.pid` can name only one process, and any older supervisor
+    // would keep its tunnel and gateway alive across `--logout`.
+    _ = stopDaemons(alloc, opts, a, false, true);
+
     // Persist only what changed. A token supplied on the command line is
     // written when the portal accepted it (reaching this point); a re-login
     // with the stored token leaves the files alone, so `frpc.toml` is not
@@ -2396,8 +2655,9 @@ fn runWebLogin(alloc: std.mem.Allocator, opts: CliOptions, a: CliSubArgs) !void 
             if (a.login_once) " (one pass)" else "; Ctrl+C stops it",
         });
     }
-    utils.frp.writeLoginPid(alloc, @intCast(std.c.getpid()));
-    defer utils.frp.clearLoginPid(alloc);
+    const supervisor_pid: u32 = @intCast(std.c.getpid());
+    utils.frp.writeLoginPid(alloc, supervisor_pid);
+    defer utils.frp.clearLoginPidIf(alloc, supervisor_pid);
 
     var threaded_daemon = std.Io.Threaded.init(alloc, .{});
     defer threaded_daemon.deinit();
@@ -2929,7 +3189,9 @@ fn printCommandHelp(name: []const u8) bool {
         \\  'zeg list-sessions --short' is used by the shell completion.
         \\
     else if (std.mem.eql(u8, canonical, "attach"))
-        \\zeg attach [NAME] [--create|-c] [--socket <PATH>] [-l <NAME|FILE>]
+        \\zeg attach [NAME|<SHARE-URL>] [--create|-c] [--socket <PATH>] [-l <NAME|FILE>]
+        \\           [--url <SHARE-URL>] [--token <TOKEN>] [--ca-cert <FILE>]
+        \\           [--insecure] [--trust-remote]
         \\
         \\  Attach to a session (alias: a). With a NAME it attaches to
         \\  <socket-dir>/<NAME>.sock (default /tmp/zeg-<uid>/; override with
@@ -2942,8 +3204,20 @@ fn printCommandHelp(name: []const u8) bool {
         \\  With -l/--layout (and no NAME/--socket) a new session with that
         \\  layout is created directly; the picker is skipped.
         \\
-        \\  Accepted but ignored: --index/-i, --insecure, --background,
-        \\  --token, --ca-cert, --force-run-commands, --remember, --forget.
+        \\  Remote session: give a share URL (or --url <URL>, or `--url -` to
+        \\  read the URL from stdin), e.g.
+        \\    zeg attach 'https://zeg.example.com/user/alice/?session=dev#token=...'
+        \\  The token is taken from the URL fragment, or --token; --ca-cert
+        \\  adds a private CA, --insecure disables certificate verification,
+        \\  and --trust-remote disables the default OSC/DCS output filter.
+        \\  In a remote session, pressing `d` in a file-tree pane downloads the
+        \\  selected file into `<user Downloads>/zeg`. The status bar
+        \\  briefly shows `Download saved: <absolute path>`,
+        \\  `Already downloaded: <absolute path>`, or
+        \\  `Download failed (<file>): <error>`.
+        \\
+        \\  Accepted but ignored: --index/-i, --background,
+        \\  --force-run-commands, --remember, --forget.
         \\
     else if (std.mem.eql(u8, canonical, "watch"))
         \\zeg watch [NAME] [--socket <PATH>]
@@ -3063,7 +3337,11 @@ fn printCommandHelp(name: []const u8) bool {
         \\  cwd). Enter opens text files in the editor and makes directories the
         \\  tree root; non-text files copy their absolute path. `y` copies the
         \\  selected file/directory path to both the system clipboard and zeg's
-        \\  in-memory clipboard (Ctrl+v). Right/l expands directories only;
+        \\  in-memory clipboard (Ctrl+v). `d` downloads the selected regular file
+        \\  through the web gateway: a web terminal downloads it in the browser;
+        \\  `zeg attach --url` saves it into `<user Downloads>/zeg` and
+        \\  shows `Download saved: <path>` / `Already downloaded` / `Download
+        \\  failed` on the status bar. Right/l expands directories only;
         \\  Left/h collapses; Space toggles a directory (files are inert);
         \\  mouse double-click opens/copies. Manually launched explorers quit
         \\  with q/Esc/Ctrl+c; layout-created explorers ignore those keys.
@@ -3283,14 +3561,20 @@ fn printCommandHelp(name: []const u8) bool {
         \\    anything. Sessions become reachable with `zeg web --up`.
         \\
         \\  --logout [--forget] [--dry-run]
-        \\    Go offline: stop the tunnel and the web gateway. The saved login
-        \\    is kept, so the next `zeg web --login` needs no token. --forget
-        \\    deletes it as well (use it when the token was revoked).
+        \\    Go offline: stop the tunnel and the web gateway and clear the
+        \\    gateway state. Every local supervisor/gateway/frpc process for
+        \\    this account is stopped, including stale ones whose pid file was
+        \\    lost or overwritten; --dry-run lists what would be stopped.
+        \\    The saved login is kept, so the next `zeg web --login` needs no
+        \\    token. --forget deletes it as well (use it when the token was
+        \\    revoked).
         \\
         \\  --status [--session <NAME>] [--public-url <URL>]
         \\    Read-only. Prints the page address and, for every running
         \\    session, whether the browser can reach it (with its link) or how
-        \\    to enable it.
+        \\    to enable it. The credential-derived portal address is shown only
+        \\    while the tunnel is connected; after `--logout` the loopback
+        \\    gateway is shown as `(not reachable)`.
         \\
         \\  --up / --down [--session <NAME>]
         \\    --up makes one session reachable and prints its page link;
@@ -3316,6 +3600,17 @@ fn printCommandHelp(name: []const u8) bool {
         \\    token can watch a session but not type into it. These commands
         \\    only work on local files and never contact a server.
         \\
+        \\  Files (web terminal):
+        \\    The top-bar Upload button stores a file for the session; HTTP
+        \\    endpoints live under <base>files/<session>/ (GET list/download,
+        \\    PUT upload, DELETE; ?path=<abs> downloads a server-local file
+        \\    from the file tree). Opening a download URL in a browser without
+        \\    the portal session shows a "Sign in to download" page and
+        \\    redirects to <portal>/login after 3 seconds; curl/API clients
+        \\    keep receiving JSON errors. In a `zeg attach --url` terminal,
+        \\    file-tree `d` saves locally and reports the path/error in the
+        \\    status bar.
+        \\
         \\  --install --frp-server <HOST> --frp-token <TOKEN> [options]
         \\    Self-hosted setup without the portal: install frpc and write its
         \\    tunnel config. --frp-mode http together with --frp-domain,
@@ -3335,7 +3630,7 @@ fn printCommandHelp(name: []const u8) bool {
         \\
         \\
     else if (std.mem.eql(u8, canonical, "update"))
-        \\zeg update [--check] [--force] [--version <V>] [--from <URL|DIR>]
+        \\zeg update [--check] [--force|-f] [--version <V>] [--from <URL|DIR>]
         \\
         \\  Replace this binary with a newer release (alias: upgrade; both
         \\  names behave identically). With no arguments the
@@ -3578,6 +3873,14 @@ fn printHelp() void {
         \\                                   attached terminals are dropped too)
         \\  Enter / Esc                      Back to normal mode
         \\
+        \\LINKS:
+        \\  HTTP(S) URLs, mailto: links and bare email addresses in pane output
+        \\  are underlined and clickable. A URL soft-wrapped onto following
+        \\  terminal rows is detected and opened as one link; a hard newline
+        \\  still ends it. Clicking opens the platform browser, or
+        \\  ZEG_OPEN_URL_COMMAND; over SSH without a command the URL is copied
+        \\  via OSC 52.
+        \\
         \\ENVIRONMENT:
         \\  ZEG_LOG_LEVEL                    Log verbosity: trace|debug|info|warn|
         \\                                   error|off (default: info)
@@ -3635,7 +3938,7 @@ fn printHelp() void {
         \\SESSION MANAGEMENT:
         \\  ls,l list-sessions               List sessions (--short,
         \\                                   --no-formatting, --reverse)
-        \\  a,   attach [NAME]               Attach (lists running sessions)
+        \\  a,   attach [NAME|<URL>]         Attach (lists running sessions; URL = remote)
         \\  w,   watch [NAME]                Watch read-only
         \\  k,   kill-session [NAME]         Kill a session (no NAME: pick)
         \\  ka,  kill-all-sessions           Kill all sessions (--yes)
@@ -3677,8 +3980,10 @@ fn printHelp() void {
         \\  setup [OPTION]                   Dump config/plugins,
         \\                                   generate completions, --check
         \\  options [KEY VALUE]              Change a runtime option
-        \\  update [--check] [--from URL]    Self-update from the release feed
-        \\                                   (alias: upgrade; --to/--base accepted)
+        \\  update [--check] [-f] [--from URL]
+        \\                                   Self-update from the release feed
+        \\                                   (alias: upgrade; --force/-f force;
+        \\                                   --to/--base accepted)
         \\  web --status                     Print session/page URLs from the
         \\                                   running web gateway
         \\  web --serve [--port N]           Multi-session WS gateway (one port)
@@ -3711,8 +4016,7 @@ fn printHelp() void {
 
         printHelpText(
             \\PARTIAL / ACCEPTED-BUT-INEFFECTIVE (see `zeg help <COMMAND>`):
-            \\  attach --index/--insecure/--background/--token/--ca-cert/
-            \\         --force-run-commands/--remember/--forget
+            \\  attach --index/--background/--force-run-commands/--remember/--forget
             \\  run/edit --start-suspended (panes start immediately)
             \\  run/edit --tab-id/--near-current-pane (active tab keeps focus)
             \\  run/edit -b/--borderless (panes keep their frames)
@@ -4013,6 +4317,16 @@ fn parseRunLikeArgs(
     try parsePaneFlags(allocator, args, cargs, cmd_args, false);
 }
 
+/// Does this positional argument look like a shared session URL (rather than
+/// a session name)? Accepts http(s):// and ws(s):// only.
+fn isRemoteUrlArg(arg: []const u8) bool {
+    const prefixes = [_][]const u8{ "http://", "https://", "ws://", "wss://" };
+    for (prefixes) |p| {
+        if (arg.len > p.len and std.ascii.startsWithIgnoreCase(arg, p)) return true;
+    }
+    return false;
+}
+
 fn parseArgs(allocator: std.mem.Allocator, args_iter: *std.process.Args.Iterator) !CliOptions {
     var opts = CliOptions{};
 
@@ -4158,6 +4472,11 @@ fn parseArgs(allocator: std.mem.Allocator, args_iter: *std.process.Args.Iterator
         } else if (std.mem.eql(u8, arg, "attach") or std.mem.eql(u8, arg, "a")) {
             var session: ?[]const u8 = null;
             var create = false;
+            var remote_url: ?[]const u8 = null;
+            var remote_token: ?[]const u8 = null;
+            var ca_cert: ?[]const u8 = null;
+            var insecure = false;
+            var trust_remote = false;
             while (args_iter.next()) |sub| {
                 if (std.mem.eql(u8, sub, "--socket")) {
                     opts.socket_path = args_iter.next() orelse return error.MissingSocketPath;
@@ -4170,15 +4489,35 @@ fn parseArgs(allocator: std.mem.Allocator, args_iter: *std.process.Args.Iterator
                     opts.layout = args_iter.next() orelse return error.MissingLayoutPath;
                 } else if (std.mem.eql(u8, sub, "--index") or std.mem.eql(u8, sub, "-i")) {
                     _ = args_iter.next(); // skip index value
-                } else if (std.mem.eql(u8, sub, "--insecure") or std.mem.eql(u8, sub, "--background")) {
+                } else if (std.mem.eql(u8, sub, "--background")) {
                     // accepted but not yet implemented
-                } else if (std.mem.eql(u8, sub, "--token") or std.mem.eql(u8, sub, "--ca-cert")) {
-                    _ = args_iter.next(); // skip value
+                } else if (std.mem.eql(u8, sub, "--insecure")) {
+                    insecure = true;
+                } else if (std.mem.eql(u8, sub, "--trust-remote") or std.mem.eql(u8, sub, "--no-filter")) {
+                    trust_remote = true;
+                } else if (std.mem.eql(u8, sub, "--url")) {
+                    remote_url = args_iter.next() orelse return error.MissingUrl;
+                } else if (std.mem.eql(u8, sub, "--token")) {
+                    remote_token = args_iter.next() orelse return error.MissingToken;
+                } else if (std.mem.eql(u8, sub, "--ca-cert")) {
+                    ca_cert = args_iter.next() orelse return error.MissingCaCert;
                 } else if (!std.mem.startsWith(u8, sub, "-")) {
-                    session = sub;
+                    if (isRemoteUrlArg(sub)) {
+                        remote_url = sub;
+                    } else {
+                        session = sub;
+                    }
                 }
             }
-            opts.mode = .{ .attach = .{ .session = session, .create = create } };
+            opts.mode = .{ .attach = .{
+                .session = session,
+                .create = create,
+                .url = remote_url,
+                .token = remote_token,
+                .ca_cert = ca_cert,
+                .insecure = insecure,
+                .trust_remote = trust_remote,
+            } };
         } else if (std.mem.eql(u8, arg, "list-sessions") or
             std.mem.eql(u8, arg, "ls") or std.mem.eql(u8, arg, "l"))
         {
@@ -4912,6 +5251,10 @@ fn parseArgs(allocator: std.mem.Allocator, args_iter: *std.process.Args.Iterator
                 std.debug.print("  action (ac)   run (r)   edit (e)   plugin (p)\n", .{});
                 std.debug.print("  pipe          subscribe (sub)   watch (w)   web   options\n", .{});
                 return error.UnknownOption;
+            }
+            if (isRemoteUrlArg(arg)) {
+                opts.mode = .{ .attach = .{ .session = null, .create = false, .url = arg } };
+                continue;
             }
             try requireValidSessionName(arg);
             opts.mode = .{ .client = .{ .session = arg } };
@@ -6922,6 +7265,12 @@ fn mainInner(alloc: std.mem.Allocator, minimal: std.process.Init.Minimal) !void 
             std.debug.print("zeg: --config-dir requires a path argument\n", .{});
         } else if (err == error.MissingDataDir) {
             std.debug.print("zeg: --data-dir requires a path argument\n", .{});
+        } else if (err == error.MissingUrl) {
+            std.debug.print("zeg: --url requires a share URL argument (or - for stdin)\n", .{});
+        } else if (err == error.MissingToken) {
+            std.debug.print("zeg: --token requires a token argument\n", .{});
+        } else if (err == error.MissingCaCert) {
+            std.debug.print("zeg: --ca-cert requires a file path\n", .{});
         } else if (err == error.MissingLayoutPath) {
             std.debug.print("zeg: -l/--layout requires a layout name or .kdl file\n", .{});
         }
@@ -7242,6 +7591,36 @@ fn mainInner(alloc: std.mem.Allocator, minimal: std.process.Init.Minimal) !void 
             }
         },
         .attach => |a| {
+            if (a.url) |remote_url| {
+                const mouse_mode = resolveMouseMode(alloc, opts);
+                client_root.remote.attachRemote(alloc, .{
+                    .url = remote_url,
+                    .token = a.token,
+                    .ca_cert = a.ca_cert,
+                    .insecure = a.insecure,
+                    .trust_remote = a.trust_remote,
+                }, mouse_mode) catch |err| {
+                    switch (err) {
+                        error.InvalidShareUrl, error.UnsupportedUrlScheme, error.MissingSessionInUrl, error.InvalidSessionName, error.MissingShareToken => {
+                            std.debug.print("zeg: invalid share URL or missing token ({s})\n", .{@errorName(err)});
+                            std.debug.print("  usage: zeg attach '<share-url>'   (the URL must include ?session=NAME#token=TOKEN)\n", .{});
+                        },
+                        error.CaCertOpenFailed => std.debug.print("zeg: could not open --ca-cert file\n", .{}),
+                        error.CaCertInvalid => std.debug.print("zeg: --ca-cert file contains no valid certificates\n", .{}),
+                        error.CaBundleFailed => std.debug.print("zeg: could not load the system CA bundle\n", .{}),
+                        error.HandshakeRejected => std.debug.print("zeg: remote gateway rejected the WebSocket upgrade (check the URL/token)\n", .{}),
+                        error.HandshakeWriteFailed, error.HandshakeReadFailed => std.debug.print("zeg: could not complete the WebSocket handshake\n", .{}),
+                        error.ConnectFailed => std.debug.print(
+                            "zeg: cannot connect to the remote gateway (connection refused or unreachable)\n" ++
+                                "  check the URL host/port and that `zeg web --serve` (or `zeg web --login`) is running there\n",
+                            .{},
+                        ),
+                        else => std.debug.print("zeg: remote attach failed: {s}\n", .{@errorName(err)}),
+                    }
+                    std.process.exit(1);
+                };
+                return;
+            }
             // Find the socket to connect to:
             //   (1) If a session name was given, use <socket_dir>/<name>.sock
             //   (2) Otherwise every live session (attached or detached, one
@@ -7975,11 +8354,28 @@ fn mainInner(alloc: std.mem.Allocator, minimal: std.process.Init.Minimal) !void 
             }
 
             // Advertised base URL: CLI > the running gateway's recorded value >
-            // config. The liveness probe above intentionally used the bind
-            // address, so a reverse-proxy-only gateway still works locally.
+            // config. A `web_public_url` derived from the kept credential is
+            // only valid while the tunnel is up; after `--logout` status falls
+            // back to the loopback address just like `zeg web --up` does.
+            const tunnel_live = tunnelConnected(alloc, opts, a);
+            const cred_public = server_root.web.credentialPublicUrl(alloc, null);
+            defer if (cred_public) |p| alloc.free(p);
+            const cfg_public_derived = cfg.public_from_credential or blk: {
+                const configured = cfg.public_url orelse break :blk false;
+                const cred = cred_public orelse break :blk false;
+                break :blk std.mem.eql(
+                    u8,
+                    std.mem.trimEnd(u8, configured, "/"),
+                    std.mem.trimEnd(u8, cred, "/"),
+                );
+            };
+            const cfg_public_ok = cfg.public_url != null and
+                (!cfg_public_derived or tunnel_live);
             var page_base_owned: ?[]u8 = null;
             defer if (page_base_owned) |p| alloc.free(p);
-            if (a.web_public_url orelse gw_public_owned orelse cfg.public_url) |raw| {
+            const public_raw: ?[]const u8 = a.web_public_url orelse gw_public_owned orelse
+                (if (cfg_public_ok) cfg.public_url else null);
+            if (public_raw) |raw| {
                 page_base_owned = utils.web_url.normalizeBase(alloc, raw) catch {
                     std.debug.print(
                         "zeg web: invalid public address '{s}' (expected host[:port] or http(s)://host[:port][/prefix])\n",
@@ -9269,4 +9665,58 @@ test "localBase points at the loopback gateway, never at the portal" {
     const custom = localBase(alloc, .{}, with_port) orelse return error.TestUnexpectedResult;
     defer alloc.free(custom);
     try std.testing.expectEqualStrings("http://127.0.0.1:4321", custom);
+}
+
+test "web process matching recognizes login/gateway/frpc command lines" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(cmdlineHasArg("zeg\x00web\x00--login\x00", "--login"));
+    try std.testing.expect(cmdlineHasArg("zeg\x00web\x00--serve\x00--no-daemonize\x00", "--serve"));
+    try std.testing.expect(!cmdlineHasArg("zeg\x00web\x00--logout\x00", "--login"));
+    const cfg = cmdlineFrpcConfig("frpc\x00-c\x00/proc/self/fd/7\x00") orelse return error.TestExpectedConfig;
+    try std.testing.expectEqualStrings("/proc/self/fd/7", cfg);
+
+    const with_xdg = "HOME=/home/alice\x00XDG_DATA_HOME=/data/xdg\x00";
+    const dir1 = envFrpDirAlloc(alloc, with_xdg) orelse return error.TestExpectedDir;
+    defer alloc.free(dir1);
+    try std.testing.expectEqualStrings("/data/xdg/zeg/frp", dir1);
+    const home_only = "HOME=/home/alice\x00";
+    const dir2 = envFrpDirAlloc(alloc, home_only) orelse return error.TestExpectedDir;
+    defer alloc.free(dir2);
+    try std.testing.expectEqualStrings("/home/alice/.local/share/zeg/frp", dir2);
+}
+
+test "zeg main parseArgs attach URL 形式" {
+    const alloc = std.testing.allocator;
+    const argv = [_][*:0]const u8{
+        "zeg", "attach", "https://zeg.example.com/user/alice/?session=dev#token=abc",
+    };
+    var iter = std.process.Args.Iterator.init(.{ .vector = &argv });
+    defer iter.deinit();
+    _ = iter.next();
+    const opts = try parseArgs(alloc, &iter);
+    try std.testing.expect(opts.mode == .attach);
+    try std.testing.expectEqualStrings("https://zeg.example.com/user/alice/?session=dev#token=abc", opts.mode.attach.url.?);
+    try std.testing.expect(opts.mode.attach.session == null);
+
+    const argv2 = [_][*:0]const u8{
+        "zeg",
+        "wss://host/ws/dev?token=t",
+    };
+    var iter2 = std.process.Args.Iterator.init(.{ .vector = &argv2 });
+    defer iter2.deinit();
+    _ = iter2.next();
+    const opts2 = try parseArgs(alloc, &iter2);
+    try std.testing.expect(opts2.mode == .attach);
+    try std.testing.expectEqualStrings("wss://host/ws/dev?token=t", opts2.mode.attach.url.?);
+
+    const argv3 = [_][*:0]const u8{ "zeg", "attach", "--url", "http://127.0.0.1:2010/?session=s", "--token", "tok", "--insecure", "--trust-remote", "--ca-cert", "/tmp/ca.pem" };
+    var iter3 = std.process.Args.Iterator.init(.{ .vector = &argv3 });
+    defer iter3.deinit();
+    _ = iter3.next();
+    const opts3 = try parseArgs(alloc, &iter3);
+    try std.testing.expectEqualStrings("http://127.0.0.1:2010/?session=s", opts3.mode.attach.url.?);
+    try std.testing.expectEqualStrings("tok", opts3.mode.attach.token.?);
+    try std.testing.expect(opts3.mode.attach.insecure);
+    try std.testing.expect(opts3.mode.attach.trust_remote);
+    try std.testing.expectEqualStrings("/tmp/ca.pem", opts3.mode.attach.ca_cert.?);
 }

@@ -132,6 +132,14 @@ pub const OpenUrlMsg = struct {
     url: []const u8,
 };
 
+/// A pane requested a server-local file for download (the file tree's `d`
+/// hotkey). Web pages turn it into a gateway `files/...?path=` download; the
+/// remote-attach shim fetches it to the user's machine; native clients ignore
+/// it. `path` is the absolute server-side path of the regular file.
+pub const DownloadFileMsg = struct {
+    path: []const u8,
+};
+
 /// Reply to the legacy `zeg web --start` (removed): bind address/port and token, so
 /// the CLI can print the full URL.
 pub const WebServerStartedMsg = struct {
@@ -177,6 +185,7 @@ pub const ServerToClientMsg = union(enum) {
     switch_input_mode: SwitchInputModeMsg,
     set_mouse_mode: SetMouseModeMsg,
     open_url: OpenUrlMsg,
+    download_file: DownloadFileMsg,
     list_sessions_response: ListSessionsResponseMsg,
 };
 
@@ -209,6 +218,11 @@ test "zeg utils ipc server_to_client PaneRenderUpdateMsg 构造" {
 test "zeg utils ipc server_to_client OpenUrlMsg 构造" {
     const msg = ServerToClientMsg{ .open_url = .{ .url = "https://example.com" } };
     try std.testing.expectEqualStrings("https://example.com", msg.open_url.url);
+}
+
+test "zeg utils ipc server_to_client DownloadFileMsg 构造" {
+    const msg = ServerToClientMsg{ .download_file = .{ .path = "/tmp/report.log" } };
+    try std.testing.expectEqualStrings("/tmp/report.log", msg.download_file.path);
 }
 
 test "zeg utils ipc server_to_client RenderMsg 默认无几何信息" {

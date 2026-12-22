@@ -1,6 +1,6 @@
 # Zeg keyboard shortcuts
 
-> Last updated: 2026-11-26
+> Last updated: 2026-12-22
 
 Zeg organizes shortcuts with **modes**: ordinary input goes to the pane, while
 action keys open a menu. This document describes the current implementation.
@@ -561,7 +561,10 @@ are truncated from the end.
 Keys inside the explorer: `j/k` / arrows move, `h/l` / left/right collapse or
 expand directories, `Enter` opens (text files via `zeg edit --stacked`;
 directories become the file-tree root), and `y` copies the complete path of the
-selected file or directory. Opening a file that is already being edited
+selected file or directory, and `d` downloads the selected regular file through
+the web gateway (browser download in a web terminal; `zeg attach --url` saves
+it into `<user Downloads>/zeg` and shows the absolute path or error in the
+status bar). Opening a file that is already being edited
 switches to and focuses that pane instead of creating another editor. When the
 tab has no `editor` pane, the editor is stacked beside the explorer (right
 neighbour first, then left); with no horizontal neighbour it opens as a split

@@ -411,6 +411,10 @@ pub const Grid = struct {
     /// Text received via OSC 52 (set-clipboard); drained by the screen thread
     /// and forwarded to the outer terminal. Owned by the grid.
     pending_clipboard_update: ?[]u8 = null,
+    /// Absolute file path requested by a pane via OSC 5522 (`zeg-download`);
+    /// drained by the screen thread and broadcast to clients as
+    /// `download_file`. Owned by the grid.
+    pending_download_request: ?[]u8 = null,
     /// Replies the terminal owes the application for DA/DSR/OSC-color queries.
     /// The screen drains this after `processBytes` and writes it back to the
     /// pane's PTY, like a real terminal would.
@@ -496,6 +500,7 @@ pub const Grid = struct {
         self.title_stack_len.deinit(self.allocator);
         if (self.current_hyperlink.len > 0) self.allocator.free(self.current_hyperlink);
         if (self.pending_clipboard_update) |p| self.allocator.free(p);
+        if (self.pending_download_request) |p| self.allocator.free(p);
         self.pending_responses.deinit(self.allocator);
         if (self.cwd) |c| self.allocator.free(c);
     }
@@ -3081,6 +3086,27 @@ pub const Grid = struct {
                 if (self.pending_clipboard_update) |old| self.allocator.free(old);
                 self.pending_clipboard_update = clip;
             },
+            5522 => {
+                // Internal zeg extension from the file tree: base64 of an
+                // absolute regular-file path. Invalid payloads are ignored.
+                const prefix = "zeg-download;";
+                if (!std.mem.startsWith(u8, params, prefix)) return;
+                const data = params[prefix.len..];
+                if (data.len == 0) return;
+                const decoder = std.base64.standard.Decoder;
+                const size = decoder.calcSizeForSlice(data) catch return;
+                const path = self.allocator.alloc(u8, size) catch return;
+                decoder.decode(path, data) catch {
+                    self.allocator.free(path);
+                    return;
+                };
+                if (path.len == 0 or path[0] != '/' or std.mem.indexOfScalar(u8, path, 0) != null) {
+                    self.allocator.free(path);
+                    return;
+                }
+                if (self.pending_download_request) |old| self.allocator.free(old);
+                self.pending_download_request = path;
+            },
             104, 105, 106, 110, 111, 112 => {}, // Color reset
             else => {},
         }
@@ -4291,6 +4317,20 @@ test "zeg server panes grid OSC52 剪贴板" {
     // A second update replaces the first.
     grid.processString("\x1b]52;c;d29ybGQ=\x07"); // "world"
     try std.testing.expectEqualStrings("world", grid.pending_clipboard_update.?);
+}
+
+test "zeg server panes grid OSC5522 下载请求" {
+    var grid = try Grid.init(std.testing.allocator, 10, 3);
+    defer grid.deinit();
+
+    // "/tmp/a.txt" in base64.
+    grid.processString("\x1b]5522;zeg-download;L3RtcC9hLnR4dA==\x07");
+    try std.testing.expect(grid.pending_download_request != null);
+    try std.testing.expectEqualStrings("/tmp/a.txt", grid.pending_download_request.?);
+
+    // A relative path is rejected and leaves the pending request unchanged.
+    grid.processString("\x1b]5522;zeg-download;YS50eHQ=\x07"); // "a.txt"
+    try std.testing.expectEqualStrings("/tmp/a.txt", grid.pending_download_request.?);
 }
 
 test "zeg server panes grid UTF-8 解码与宽字符" {

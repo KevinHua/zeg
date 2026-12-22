@@ -1,6 +1,6 @@
 # zeg web — use zeg from a browser
 
-> Last updated: 2026-12-02
+> Last updated: 2026-12-22
 
 `zeg web` opens your zeg sessions in a browser: the same panes, tabs, menus and
 keyboard shortcuts you get in the terminal, on a laptop, tablet or phone.
@@ -156,6 +156,10 @@ zeg web --logout --dry-run   # print what would be stopped, change nothing
 ```
 
 Tabs that are already open stop working; sessions themselves keep running.
+It stops every local supervisor/gateway/frpc process for this account (also
+stale ones whose PID file was lost or overwritten) and clears the gateway state,
+so a later `--up` cannot make the public URL work again until `--login`.
+`--dry-run` lists the processes it would stop.
 
 ### 3.4 `--status`
 
@@ -184,6 +188,9 @@ zeg web: gateway http://127.0.0.1:2010/
   `(not reachable)`, plus the `zeg web --serve` command that starts it.
 - Page links use `--public-url` if given, else the address the running gateway
   advertises, else the configured public URL, else `http://<bind>:<port>`.
+  An address derived from the saved login credential is only advertised while
+  the tunnel is connected; after `--logout`, status shows the loopback gateway
+  as `(not reachable)`.
 
 ### 3.5 `--up` / `--down`
 
@@ -334,6 +341,17 @@ The page served by the gateway is a full zeg terminal:
 - Typing, keyboard shortcuts, menus, mouse clicks, scrolling and double-click
   copy all work like the desktop client; a read-only connection shows
   `connected (read-only)` and accepts no input.
+- After connecting, the **Upload** button in the top bar uploads a file to the
+  session's file store (files above the per-file limit are rejected before
+  sending) and shows the server-local stored path plus its download address on
+  success; read-only connections cannot upload. Opening a download address in
+  a browser without the portal session shows a "Sign in to download" page and
+  redirects to the portal login after three seconds.
+- In the `zeg file-tree` pane, `d` downloads the selected regular file through
+  the gateway: a browser terminal starts the download and shows its address,
+  and a `zeg attach --url` terminal saves it into `<user Downloads>/zeg` and
+  briefly shows `Download saved: <absolute path>` (or `Already downloaded` /
+  `Download failed`) on the status bar.
 - Phones and tablets have no Ctrl/Alt keys: use the sticky `CTRL +`, `ALT +`,
   `SHIFT +`, `TAB` and `ESC` buttons on the right of the status bar. Tap a
   modifier, then type the key. Detaching is done with a double-tapped `Ctrl+q`
@@ -341,6 +359,85 @@ The page served by the gateway is a full zeg terminal:
 - Page URL tweaks: `?font=<css font list>`,
   `?fontSize=<6..48>`, `?cjkWidth=natural` (no CJK size scaling) and `?debug=1`
   (overlay of screen/viewport sizes — useful on phones without devtools).
+
+### Transferring files over HTTP
+
+The gateway exposes a small file store per session under the same base path as
+the page (for example `/user/<uid>/files/<session>/`). Send the session token
+in `Authorization: Bearer <token>` or `X-Zeg-Token: <token>`; login tokens work
+too. Behind the portal, use `X-Zeg-Token`: the portal's ForwardAuth treats
+`Authorization` as its own login bearer, so a zeg session token there gets
+rejected with 401. Read-only tokens may list and download, but uploads/deletes
+get 403.
+
+| Request | What it does |
+|---|---|
+| `GET <base>files/<session>/` | JSON list: `name`, `size`, `mtime`, `etag` |
+| `PUT <base>files/<session>/<name>` | Upload a file (raw body; `Content-Length` or `Transfer-Encoding: chunked`; `Expect: 100-continue` supported) |
+| `GET` / `HEAD <base>files/<session>/<name>` | Download (`Range`, `If-Range`, `ETag`/`If-None-Match`, `Last-Modified`/`If-Modified-Since`, `Accept-Encoding: gzip` for text) |
+| `DELETE <base>files/<session>/<name>` | Delete the file |
+| `GET` / `HEAD <base>files/<session>/?path=<abs-path>` | Download a server-local regular file selected by the file tree (`d`); writable credentials only |
+
+The `?path=` form is what the file-tree `d` hotkey uses: a web terminal turns
+it into a browser download and shows the address, while `zeg attach --url`
+fetches it into `<user Downloads>/zeg` automatically. Read-only tokens get
+`403` for arbitrary host paths and remain limited to the incoming store.
+
+```bash
+BASE=http://127.0.0.1:2010
+TOKEN=... # from `zeg web --status`
+
+# upload / download
+curl -T ./report.log -H "Authorization: Bearer $TOKEN" "$BASE/files/dev/report.log"
+curl -o report.log -H "Authorization: Bearer $TOKEN" "$BASE/files/dev/report.log"
+curl -C - -o report.log -H "Authorization: Bearer $TOKEN" "$BASE/files/dev/report.log"
+# list / delete
+curl -H "Authorization: Bearer $TOKEN" "$BASE/files/dev/"
+curl -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/files/dev/report.log"
+```
+
+Uploads are written atomically (temporary file + rename) and stored under
+`<user Downloads>/zeg/<session>/` (Linux: `$XDG_DOWNLOAD_DIR` from
+`user-dirs.dirs`, falling back to `~/Downloads`; macOS/Windows: `~/Downloads`).
+Defaults: 512 MiB per file, 1 GiB per session, 16
+concurrent uploads; exceed them to get `413`/`429`. Uploads with
+`?gzip=1` are gzip-compressed bodies that the gateway decompresses before
+storing (compressed body up to 64 MiB). Each HTTP request uses
+`Connection: close` (no keep-alive). When putting nginx in front, allow large
+bodies and disable request buffering (`client_max_body_size` /
+`proxy_request_buffering off;`, see `packaging/nginx/zeg-web.conf.example`).
+
+### Connecting from another `zeg` (share URL)
+
+A `zeg` on another machine can open the same shared session URL directly in
+its terminal instead of a browser:
+
+```bash
+# page URL printed by --status/--up (token is in the #fragment)
+zeg attach 'https://zeg.example.com/user/alice/?session=dev#token=<TOKEN>'
+
+# or directly a WebSocket URL
+zeg attach --url 'wss://zeg.example.com/user/alice/ws/dev?token=<TOKEN>'
+
+# shorthand: a URL as the first argument also attaches
+zeg 'http://127.0.0.1:2010/?session=dev#token=<TOKEN>'
+
+# read the URL from stdin (keeps it out of shell history)
+zeg attach --url -
+```
+
+- `--token <TOKEN>` overrides/adds the token if the URL has none.
+- `--ca-cert <FILE>` trusts a private CA; `--insecure` skips certificate
+  verification (test environments only).
+- Remote render output is filtered by default: OSC (window title, hyperlinks,
+  OSC 52 clipboard), DCS/APC/PM/SOS and unsafe private modes are stripped.
+  `--trust-remote` disables the filter.
+- Read-only share tokens still cannot type or click (enforced by the gateway);
+  the remote dimension (scrollback/reflow for a smaller local terminal) is not
+  locally emulated yet. There is no automatic reconnect: run the command again
+  after a disconnect.
+- A shared URL uses the session's existing token (from `--up`) or a login token
+  (`--create-token` / `--create-read-only-token`), just like the browser page.
 
 ---
 

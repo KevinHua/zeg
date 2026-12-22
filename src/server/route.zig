@@ -1,7 +1,6 @@
 /// Route — message routing between threads.
 ///
 /// Handles IPC frame reading, keybind lookup, and Action→Instruction dispatch.
-
 const std = @import("std");
 const utils = @import("utils");
 const thread_bus = @import("thread_bus.zig");
@@ -349,7 +348,7 @@ fn convertIpcAction(allocator: std.mem.Allocator, ipc: IpcAction) !Action {
         } },
         .mouse_event => |m| Action{ .mouse_event = .{
             .event = .{
-                .event_type = @enumFromInt(@intFromEnum(m.event.event_type)),
+                .event_type = @fromBackingInt(@intCast(@backingInt(m.event.event_type))),
                 .left = m.event.left,
                 .right = m.event.right,
                 .middle = m.event.middle,
@@ -371,7 +370,7 @@ fn convertIpcAction(allocator: std.mem.Allocator, ipc: IpcAction) !Action {
             .up => .up,
         } } },
         .search_toggle_option => |s| Action{ .search_toggle_option = .{
-            .option = @enumFromInt(@intFromEnum(s.option)),
+            .option = @fromBackingInt(@intCast(@backingInt(s.option))),
         } },
         .toggle_mouse_mode => Action.toggle_mouse_mode,
         .previous_swap_layout => Action.previous_swap_layout,
@@ -547,7 +546,7 @@ fn exitActionModeToNormal(current_mode: *InputMode, senders: ThreadSenders, clie
         .pane, .tab, .move, .resize, .session => {
             current_mode.* = .normal;
             if (senders.shared_mode) |sm| {
-                sm.store(@intCast(@intFromEnum(InputMode.normal)), .monotonic);
+                sm.store(@intCast(@backingInt(InputMode.normal)), .monotonic);
             }
             try senders.sendToScreen(.{ .switch_to_mode = .{
                 .client_id = client_id,
@@ -555,7 +554,7 @@ fn exitActionModeToNormal(current_mode: *InputMode, senders: ThreadSenders, clie
             } });
             try senders.sendToServer(.{ .change_mode = .{
                 .client_id = client_id,
-                .mode = @intCast(@intFromEnum(InputMode.normal)),
+                .mode = @intCast(@backingInt(InputMode.normal)),
             } });
         },
         else => {},
@@ -576,7 +575,7 @@ fn resetModeBeforeLeaving(current_mode: *InputMode, previous_mode: *InputMode, s
     current_mode.* = .normal;
     previous_mode.* = .normal;
     if (senders.shared_mode) |sm| {
-        sm.store(@intCast(@intFromEnum(InputMode.normal)), .monotonic);
+        sm.store(@intCast(@backingInt(InputMode.normal)), .monotonic);
     }
     try senders.sendToScreen(.{ .switch_to_mode = .{
         .client_id = client_id,
@@ -584,7 +583,7 @@ fn resetModeBeforeLeaving(current_mode: *InputMode, previous_mode: *InputMode, s
     } });
     try senders.sendToServer(.{ .change_mode = .{
         .client_id = client_id,
-        .mode = @intCast(@intFromEnum(InputMode.normal)),
+        .mode = @intCast(@backingInt(InputMode.normal)),
     } });
 }
 
@@ -793,7 +792,7 @@ fn routeAction(allocator: std.mem.Allocator, senders: ThreadSenders, client_id: 
             }
             current_mode.* = target;
             if (senders.shared_mode) |sm| {
-                sm.store(@intCast(@intFromEnum(target)), .monotonic);
+                sm.store(@intCast(@backingInt(target)), .monotonic);
             }
             try senders.sendToScreen(.{ .switch_to_mode = .{
                 .client_id = client_id,
@@ -801,14 +800,14 @@ fn routeAction(allocator: std.mem.Allocator, senders: ThreadSenders, client_id: 
             } });
             try senders.sendToServer(.{ .change_mode = .{
                 .client_id = client_id,
-                .mode = @intCast(@intFromEnum(target)),
+                .mode = @intCast(@backingInt(target)),
             } });
         },
 
         .switch_mode_for_all_clients => |s| {
             current_mode.* = s.input_mode;
             if (senders.shared_mode) |sm| {
-                sm.store(@intCast(@intFromEnum(s.input_mode)), .monotonic);
+                sm.store(@intCast(@backingInt(s.input_mode)), .monotonic);
             }
             try senders.sendToScreen(.{ .switch_to_mode = .{
                 .client_id = client_id,
@@ -816,7 +815,7 @@ fn routeAction(allocator: std.mem.Allocator, senders: ThreadSenders, client_id: 
             } });
             try senders.sendToServer(.{ .change_mode = .{
                 .client_id = client_id,
-                .mode = @intCast(@intFromEnum(s.input_mode)),
+                .mode = @intCast(@backingInt(s.input_mode)),
             } });
         },
 
@@ -1251,16 +1250,18 @@ fn routeAction(allocator: std.mem.Allocator, senders: ThreadSenders, client_id: 
             try exitActionModeToNormal(current_mode, senders, client_id);
             if (e.floating) {
                 const open_path = try allocator.dupe(u8, e.payload.path);
-                try senders.sendToScreen(.{ .new_floating_pane = .{
-                    .client_id = client_id,
-                    .command = command,
-                    .cwd = cwd,
-                    .pane_name = title,
-                    // Editors exit with the pane when they quit.
-                    .close_on_exit = true,
-                    .coordinates = e.coordinates,
-                    .open_path = open_path,
-                } });
+                try senders.sendToScreen(.{
+                    .new_floating_pane = .{
+                        .client_id = client_id,
+                        .command = command,
+                        .cwd = cwd,
+                        .pane_name = title,
+                        // Editors exit with the pane when they quit.
+                        .close_on_exit = true,
+                        .coordinates = e.coordinates,
+                        .open_path = open_path,
+                    },
+                });
             } else if (e.in_place or e.target_role != null) {
                 // Zig has no pane suspension yet: approximate in-place with a
                 // stacked pane. A target role resolves to the layout's editor
@@ -1330,19 +1331,21 @@ fn routeAction(allocator: std.mem.Allocator, senders: ThreadSenders, client_id: 
                     .unblock_condition = n.unblock_condition,
                 } });
             } else {
-                try senders.sendToScreen(.{ .new_pane = .{
-                    .pane_id = .{ .terminal = 0 },
-                    .tab_id = 0,
-                    .direction = null,
-                    .command = command,
-                    .pane_name = pane_name,
-                    .cwd = cwd,
-                    // Blocking panes close when their command exits (that event
-                    // is what unblocks the CLI client).
-                    .close_on_exit = n.command != null,
-                    .blocked_client_id = client_id,
-                    .unblock_condition = n.unblock_condition,
-                } });
+                try senders.sendToScreen(.{
+                    .new_pane = .{
+                        .pane_id = .{ .terminal = 0 },
+                        .tab_id = 0,
+                        .direction = null,
+                        .command = command,
+                        .pane_name = pane_name,
+                        .cwd = cwd,
+                        // Blocking panes close when their command exits (that event
+                        // is what unblocks the CLI client).
+                        .close_on_exit = n.command != null,
+                        .blocked_client_id = client_id,
+                        .unblock_condition = n.unblock_condition,
+                    },
+                });
             }
             // Skip the trailing unblock_input_thread — the CLI client stays
             // connected until the pane exits (see blocked_pane_exit).
@@ -1559,23 +1562,23 @@ fn routeAction(allocator: std.mem.Allocator, senders: ThreadSenders, client_id: 
             };
             current_mode.* = new_mode;
             if (senders.shared_mode) |sm| {
-                sm.store(@intCast(@intFromEnum(new_mode)), .monotonic);
+                sm.store(@intCast(@backingInt(new_mode)), .monotonic);
             }
             try senders.sendToScreen(.{ .confirm = .{ .client_id = client_id } });
             try senders.sendToServer(.{ .change_mode = .{
                 .client_id = client_id,
-                .mode = @intCast(@intFromEnum(new_mode)),
+                .mode = @intCast(@backingInt(new_mode)),
             } });
         },
         .deny => {
             current_mode.* = .normal;
             if (senders.shared_mode) |sm| {
-                sm.store(@intCast(@intFromEnum(InputMode.normal)), .monotonic);
+                sm.store(@intCast(@backingInt(InputMode.normal)), .monotonic);
             }
             try senders.sendToScreen(.{ .deny = .{ .client_id = client_id } });
             try senders.sendToServer(.{ .change_mode = .{
                 .client_id = client_id,
-                .mode = @intCast(@intFromEnum(InputMode.normal)),
+                .mode = @intCast(@backingInt(InputMode.normal)),
             } });
         },
         .rename_backspace => {
@@ -2198,6 +2201,24 @@ fn dispatchMessage(allocator: std.mem.Allocator, senders: ThreadSenders, client_
                 .shift = m.shift,
             } });
         },
+        .show_status_hint => |s| {
+            // The JSON parse arena is freed after dispatch: hand the screen an
+            // owned copy, which it frees after copying into its status buffer.
+            if (s.text.len == 0) {
+                senders.sendToScreen(.{ .show_status_hint = .{
+                    .text = "",
+                    .duration_ms = s.duration_ms,
+                } }) catch {};
+            } else {
+                const text = try allocator.dupe(u8, s.text);
+                senders.sendToScreen(.{ .show_status_hint = .{
+                    .text = text,
+                    .duration_ms = s.duration_ms,
+                } }) catch {
+                    allocator.free(text);
+                };
+            }
+        },
         .first_client_connected => |p| {
             try senders.sendToServer(.{ .first_client_connected = .{ .client_id = client_id, .is_web_client = p.is_web_client } });
             try senders.sendToScreen(.{ .add_client = .{
@@ -2355,7 +2376,7 @@ pub fn routeThreadMain(allocator: std.mem.Allocator, senders: ThreadSenders, fd:
         // Sync from shared mode — picks up mode changes from screen's
         // restoreModeFromPane (focus changes that restore a pane's saved mode).
         if (senders.shared_mode) |sm| {
-            current_mode = @as(InputMode, @enumFromInt(sm.load(.monotonic)));
+            current_mode = @as(InputMode, @fromBackingInt(@intCast(sm.load(.monotonic))));
         }
 
         try dispatchMessage(allocator, senders, client_id, msg.value, keybinds, &current_mode, &previous_mode, &last_ctrl_q_ms);
@@ -2420,17 +2441,17 @@ test "zeg server route routeKeyInMode 按模式分发菜单点击" {
     defer kb.deinit();
     kb.populateDefaults(std.testing.allocator);
 
-    var shared = std.atomic.Value(u8).init(@intFromEnum(InputMode.normal));
+    var shared = std.atomic.Value(u8).init(@backingInt(InputMode.normal));
     const senders = ThreadSenders{ .shared_mode = &shared };
 
     // First-line PANE tile: Ctrl+p enters pane mode.
     try routeKeyInMode(std.testing.allocator, senders, 1, &kb, .normal, "Ctrl p");
-    try std.testing.expectEqual(@intFromEnum(InputMode.pane), shared.load(.monotonic));
+    try std.testing.expectEqual(@backingInt(InputMode.pane), shared.load(.monotonic));
 
     // Second-line PANE "New pane" item: n runs NewPane and returns to normal.
-    shared.store(@intFromEnum(InputMode.pane), .monotonic);
+    shared.store(@backingInt(InputMode.pane), .monotonic);
     try routeKeyInMode(std.testing.allocator, senders, 1, &kb, .pane, "n");
-    try std.testing.expectEqual(@intFromEnum(InputMode.normal), shared.load(.monotonic));
+    try std.testing.expectEqual(@backingInt(InputMode.normal), shared.load(.monotonic));
 
     // Unknown display-only chords are a harmless no-op.
     try routeKeyInMode(std.testing.allocator, senders, 1, &kb, .normal, "Ctrl+unknown");
@@ -2481,7 +2502,7 @@ test "zeg server route routeKeyInMode 菜单点击先折叠展开的状态栏菜
     kb.populateDefaults(std.testing.allocator);
     var ch = thread_bus.Channel(ScreenInstruction).init(std.testing.allocator);
     defer ch.deinit();
-    var shared = std.atomic.Value(u8).init(@intFromEnum(InputMode.normal));
+    var shared = std.atomic.Value(u8).init(@backingInt(InputMode.normal));
     const senders = ThreadSenders{
         .to_screen = thread_bus.SenderWithContext(ScreenInstruction).init(&ch),
         .shared_mode = &shared,
@@ -2493,7 +2514,7 @@ test "zeg server route routeKeyInMode 菜单点击先折叠展开的状态栏菜
     try std.testing.expect(first == .collapse_status_expansion);
     const second = ch.receive() orelse return error.TestUnexpectedResult;
     try std.testing.expect(second == .switch_to_mode);
-    try std.testing.expectEqual(@intFromEnum(InputMode.pane), shared.load(.monotonic));
+    try std.testing.expectEqual(@backingInt(InputMode.pane), shared.load(.monotonic));
 }
 
 test "zeg server route expand_status_hints 转发到 screen" {
@@ -2538,7 +2559,7 @@ test "zeg server route routeAction detach 先恢复 NORMAL 再断开" {
     defer server_ch.deinit();
 
     // SESSION menu up (Ctrl+o), the user presses `d` (= Detach).
-    var shared = std.atomic.Value(u8).init(@intFromEnum(InputMode.session));
+    var shared = std.atomic.Value(u8).init(@backingInt(InputMode.session));
     const senders = ThreadSenders{
         .to_screen = thread_bus.SenderWithContext(ScreenInstruction).init(&screen_ch),
         .to_server = thread_bus.SenderWithContext(ServerInstruction).init(&server_ch),
@@ -2552,13 +2573,13 @@ test "zeg server route routeAction detach 先恢复 NORMAL 再断开" {
     // NORMAL, so a plain `d` reaches the pane instead of detaching again.
     const to_screen = screen_ch.receive() orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.meta.eql(to_screen, ScreenInstruction{ .switch_to_mode = .{ .client_id = 3, .mode = .normal } }));
-    try std.testing.expectEqual(@as(u8, @intFromEnum(InputMode.normal)), shared.load(.monotonic));
+    try std.testing.expectEqual(@as(u8, @backingInt(InputMode.normal)), shared.load(.monotonic));
     try std.testing.expectEqual(InputMode.normal, mode);
     try std.testing.expectEqual(InputMode.normal, prev);
 
     // The client's own mode is synced first, then the detach is requested.
     const first_server = server_ch.receive() orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.meta.eql(first_server, ServerInstruction{ .change_mode = .{ .client_id = 3, .mode = @intCast(@intFromEnum(InputMode.normal)) } }));
+    try std.testing.expect(std.meta.eql(first_server, ServerInstruction{ .change_mode = .{ .client_id = 3, .mode = @intCast(@backingInt(InputMode.normal)) } }));
     const second_server = server_ch.receive() orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.meta.eql(second_server, ServerInstruction{ .detach_client = 3 }));
 }
@@ -2598,13 +2619,13 @@ test "zeg server route PANE e 进入导出输入模式" {
     defer kb.deinit();
     kb.populateDefaults(std.testing.allocator);
 
-    var shared = std.atomic.Value(u8).init(@intFromEnum(InputMode.pane));
+    var shared = std.atomic.Value(u8).init(@backingInt(InputMode.pane));
     const senders = ThreadSenders{ .shared_mode = &shared };
 
     try routeKeyInMode(std.testing.allocator, senders, 1, &kb, .pane, "e");
     // The first bound action enters rename_pane (the inline input buffer); the
     // second marks the screen prompt as an export prompt.
-    try std.testing.expectEqual(@intFromEnum(InputMode.rename_pane), shared.load(.monotonic));
+    try std.testing.expectEqual(@backingInt(InputMode.rename_pane), shared.load(.monotonic));
 }
 
 test "zeg server route 编辑窗格标题使用具体编辑器程序名" {

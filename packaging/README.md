@@ -10,7 +10,9 @@ files, replace placeholders, and keep secrets outside the repository.
 ## One-line install (curl/wget)
 
 The installer detects macOS/Linux and the architecture, downloads the matching
-release archive, verifies `SHA256SUMS`, and installs `zeg`. On non-root macOS
+release archive, verifies `SHA256SUMS`, and installs `zeg`. By default it asks
+the release directory for `latest.txt` and installs the newest version; pin a
+specific version with `--version X.Y.Z` (or `ZEG_VERSION=X.Y.Z`). On non-root macOS
 it installs to `~/.local/bin` and never writes into Homebrew/system prefixes;
 on Linux it uses a writable `/usr/local/bin` (or `~/.local/bin`). `--system`
 installs to `/usr/local/bin` with sudo, and `--user` / `--prefix` / `--bin-dir`
@@ -30,9 +32,9 @@ wget -qO- https://raw.githubusercontent.com/OWNER/REPO/main/packaging/install.sh
 Useful variants:
 
 ```sh
-# force a user-local install and pin the version
+# force a user-local install and pin a version
 curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/packaging/install.sh \
-  | ZEG_REPO=OWNER/REPO sh -s -- --user --version 0.1.0
+  | ZEG_REPO=OWNER/REPO sh -s -- --user --version 0.1.1
 
 # install from a local dist/ directory (source checkout)
 ZEG_BASE_URL=$PWD/dist sh packaging/install.sh --bin-dir /tmp/zeg/bin

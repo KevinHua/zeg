@@ -407,6 +407,13 @@ storing (compressed body up to 64 MiB). Each HTTP request uses
 bodies and disable request buffering (`client_max_body_size` /
 `proxy_request_buffering off;`, see `packaging/nginx/zeg-web.conf.example`).
 
+`zeg upload <FILE> [<SHARE-URL>]` uploads from a terminal using the same
+endpoint; the remote file name is the local basename. A share URL supplies the
+gateway/session/token (also `--url`, `--token`, `--ca-cert`, `--insecure`).
+Inside a session pane — including a `zeg attach --url` shell — the URL can be
+omitted: `$ZEG_SESSION_NAME` selects the session and the local gateway/session
+token are used on that machine.
+
 ### Connecting from another `zeg` (share URL)
 
 A `zeg` on another machine can open the same shared session URL directly in

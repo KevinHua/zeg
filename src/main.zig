@@ -361,6 +361,14 @@ const CliOptions = struct {
             insecure: bool = false,
             trust_remote: bool = false,
         },
+        /// `zeg upload <FILE> [<SHARE-URL>]`
+        upload: struct {
+            file: []const u8,
+            url: ?[]const u8 = null,
+            token: ?[]const u8 = null,
+            ca_cert: ?[]const u8 = null,
+            insecure: bool = false,
+        },
         kill_session: ?[]const u8,
         delete_session: struct { target: ?[]const u8, force: bool },
         kill_all_sessions: bool,
@@ -765,6 +773,126 @@ fn resolveTokenUrlSession(allocator: std.mem.Allocator, requested: ?[]const u8) 
         }
     } else |_| {}
     return null;
+}
+
+/// Local loopback base URL for the gateway on this machine (used when
+/// `zeg upload` omits the share URL inside an attached session shell).
+fn resolveLocalGatewayBase(allocator: std.mem.Allocator, opts: CliOptions) ?[]u8 {
+    var cfg = resolveWebGatewayDefaults(allocator, opts);
+    defer cfg.deinit(allocator);
+
+    var state_ip: ?[]u8 = null;
+    var state_port: u16 = 0;
+    defer if (state_ip) |p| allocator.free(p);
+    if (server_root.web.readGatewayState(allocator)) |gw| {
+        state_ip = gw.ip;
+        if (gw.public_url) |p| allocator.free(p);
+        state_port = gw.port;
+    }
+
+    var ip: []const u8 = state_ip orelse cfg.ip orelse "127.0.0.1";
+    if (std.mem.eql(u8, ip, "0.0.0.0") or std.mem.eql(u8, ip, "::") or std.mem.eql(u8, ip, "[::]"))
+        ip = "127.0.0.1";
+    const port: u16 = if (state_ip != null) state_port else (cfg.port orelse DEFAULT_WEB_GATEWAY_PORT);
+    if (std.mem.indexOfScalar(u8, ip, ':') != null and !std.mem.startsWith(u8, ip, "[")) {
+        return std.fmt.allocPrint(allocator, "http://[{s}]:{d}", .{ ip, port }) catch null;
+    }
+    return std.fmt.allocPrint(allocator, "http://{s}:{d}", .{ ip, port }) catch null;
+}
+
+/// `zeg upload <FILE> [<SHARE-URL>]`: PUT the local file into the session's
+/// web file store. Without a URL, use the current session's local web channel
+/// (works inside a pane of `zeg attach --url` / any zeg session).
+fn runUpload(allocator: std.mem.Allocator, opts: CliOptions, up: anytype) void {
+    var url_owned: ?[]u8 = null;
+    defer if (url_owned) |u| allocator.free(u);
+    var token_owned: ?[]u8 = null;
+    defer if (token_owned) |t| allocator.free(t);
+
+    const target_url: []const u8 = if (up.url) |u| u else blk: {
+        const session = resolveTokenUrlSession(allocator, opts.session_name) orelse {
+            std.debug.print(
+                "zeg upload: no session selected\n" ++
+                    "  pass the share URL, or run inside a session pane / with --session <NAME>\n",
+                .{},
+            );
+            std.process.exit(1);
+        };
+        defer allocator.free(session);
+        token_owned = readWebToken(allocator, session) orelse {
+            std.debug.print(
+                "zeg upload: session '{s}' has no web token\n" ++
+                    "  enable it with: zeg web --session {s} --up\n",
+                .{ session, session },
+            );
+            std.process.exit(1);
+        };
+        const base = resolveLocalGatewayBase(allocator, opts) orelse {
+            std.debug.print("zeg upload: cannot resolve the local web gateway address\n", .{});
+            std.process.exit(1);
+        };
+        defer allocator.free(base);
+        url_owned = utils.web_url.pageUrl(allocator, base, session, token_owned.?) catch {
+            std.debug.print("zeg upload: cannot build the gateway URL\n", .{});
+            std.process.exit(1);
+        };
+        break :blk url_owned.?;
+    };
+
+    const token_override: ?[]const u8 = if (token_owned) |t| t else up.token;
+    var outcome = client_root.remote.uploadFile(allocator, .{
+        .url = target_url,
+        .token = token_override,
+        .ca_cert = up.ca_cert,
+        .insecure = up.insecure,
+    }, up.file) catch |err| {
+        switch (err) {
+            error.InvalidFileName => std.debug.print(
+                "zeg upload: invalid file name (use a basename without slashes/control characters)\n",
+                .{},
+            ),
+            error.FileOpenFailed => std.debug.print("zeg upload: cannot open '{s}'\n", .{up.file}),
+            error.NotRegularFile => std.debug.print("zeg upload: not a regular file: '{s}'\n", .{up.file}),
+            error.InvalidShareUrl, error.UnsupportedUrlScheme, error.MissingSessionInUrl, error.InvalidSessionName, error.MissingShareToken => std.debug.print(
+                "zeg upload: invalid share URL or missing token ({s})\n",
+                .{@errorName(err)},
+            ),
+            error.ConnectFailed => std.debug.print("zeg upload: cannot connect to the gateway\n", .{}),
+            error.CaCertOpenFailed => std.debug.print("zeg upload: could not open --ca-cert file\n", .{}),
+            error.CaCertInvalid => std.debug.print("zeg upload: --ca-cert file contains no valid certificates\n", .{}),
+            error.CaBundleFailed => std.debug.print("zeg upload: could not load the system CA bundle\n", .{}),
+            else => std.debug.print("zeg upload: failed: {s}\n", .{@errorName(err)}),
+        }
+        std.process.exit(1);
+    };
+    defer outcome.deinit(allocator);
+
+    if (outcome.status != 200 and outcome.status != 201) {
+        const body = std.mem.trim(u8, outcome.body, " \t\r\n");
+        if (body.len > 0) {
+            std.debug.print("zeg upload: HTTP {d}: {s}\n", .{ outcome.status, body });
+        } else {
+            std.debug.print("zeg upload: HTTP {d}\n", .{outcome.status});
+        }
+        std.process.exit(1);
+    }
+
+    const name = std.fs.path.basename(up.file);
+    var saved_path: ?[]const u8 = null;
+    if (std.json.parseFromSlice(std.json.Value, allocator, outcome.body, .{})) |parsed_const| {
+        var parsed = parsed_const;
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("path")) |v| {
+                if (v == .string) saved_path = v.string;
+            }
+        }
+        if (saved_path) |p| {
+            stdoutPrint("Uploaded {s} -> {s}\n", .{ name, p });
+            return;
+        }
+    } else |_| {}
+    stdoutPrint("Uploaded {s}\n", .{name});
 }
 
 /// Is a session with this name currently running (active or detached)?
@@ -3152,8 +3280,8 @@ fn canonicalCommand(name: []const u8) ?[]const u8 {
         "kill-all-sessions", "delete-session", "delete-all-sessions", "run",
         "edit",              "file-tree",      "action",              "subscribe",
         "plugin",            "pipe",           "list-aliases",        "options",
-        "setup",             "server",         "web",                 "update",
-        "help",
+        "setup",             "server",         "web",                 "upload",
+        "update",            "help",
     };
     for (canonical_names) |c| {
         if (std.mem.eql(u8, name, c)) return c;
@@ -3629,6 +3757,24 @@ fn printCommandHelp(name: []const u8) bool {
         \\  gateway (nginx or frp); see zeg/docs/zeg-web.md.
         \\
         \\
+    else if (std.mem.eql(u8, canonical, "upload"))
+        \\zeg upload <FILE> [<SHARE-URL>] [--url <URL>] [--token <TOKEN>]
+        \\                   [--ca-cert <FILE>] [--insecure] [--session <NAME>]
+        \\
+        \\  Upload a local file to the session's web file store over the same
+        \\  HTTP endpoint the browser Upload button uses. The remote file name is
+        \\  the local basename. A share URL supplies the gateway, session and
+        \\  token; when omitted, the current session is used (inside a session
+        \\  pane, including `zeg attach --url`, $ZEG_SESSION_NAME selects it)
+        \\  together with this machine's local gateway and session web token.
+        \\
+        \\  --url <URL>         Share URL (otherwise positional URL / current
+        \\                      session)
+        \\  --token <TOKEN>     Override the URL's token
+        \\  --ca-cert <FILE>    Trust a private CA
+        \\  --insecure          Disable certificate verification
+        \\  --session <NAME>    Session to use when no URL is given
+        \\
     else if (std.mem.eql(u8, canonical, "update"))
         \\zeg update [--check] [--force|-f] [--version <V>] [--from <URL|DIR>]
         \\
@@ -3997,6 +4143,9 @@ fn printHelp() void {
         \\  web --create-token|--create-read-only-token|--list-tokens|
         \\      --revoke-token NAME|--revoke-all-tokens
         \\                                   Manage global login tokens
+        \\  upload FILE [SHARE-URL]          Upload a local file to a session's
+        \\                                   web file store (URL optional inside
+        \\                                   a session pane; basename = remote name)
         \\
     , .{VERSION}) catch return;
     printHelpText(help_text);
@@ -4740,6 +4889,62 @@ fn parseArgs(allocator: std.mem.Allocator, args_iter: *std.process.Args.Iterator
             const session = args_iter.next();
             opts.mode = .{ .cli_watch = session };
             while (args_iter.next()) |_| {}
+        } else if (std.mem.eql(u8, arg, "upload")) {
+            var file: ?[]const u8 = null;
+            var url: ?[]const u8 = null;
+            var token: ?[]const u8 = null;
+            var ca_cert: ?[]const u8 = null;
+            var insecure = false;
+            while (args_iter.next()) |sub| {
+                if (std.mem.eql(u8, sub, "--url")) {
+                    url = args_iter.next() orelse {
+                        std.debug.print("zeg upload: --url requires a share URL\n", .{});
+                        return error.MissingValue;
+                    };
+                } else if (std.mem.eql(u8, sub, "--token")) {
+                    token = args_iter.next() orelse {
+                        std.debug.print("zeg upload: --token requires a value\n", .{});
+                        return error.MissingValue;
+                    };
+                } else if (std.mem.eql(u8, sub, "--ca-cert")) {
+                    ca_cert = args_iter.next() orelse {
+                        std.debug.print("zeg upload: --ca-cert requires a path\n", .{});
+                        return error.MissingValue;
+                    };
+                } else if (std.mem.eql(u8, sub, "--insecure")) {
+                    insecure = true;
+                } else if (std.mem.eql(u8, sub, "--session") or std.mem.eql(u8, sub, "-s")) {
+                    opts.session_name = args_iter.next() orelse {
+                        std.debug.print("zeg upload: {s} requires a session name\n", .{sub});
+                        return error.MissingValue;
+                    };
+                } else if (std.mem.startsWith(u8, sub, "-")) {
+                    std.debug.print("zeg upload: unknown option: {s}\n", .{sub});
+                    return error.UnknownOption;
+                } else if (file == null) {
+                    file = sub;
+                } else if (url == null) {
+                    url = sub;
+                } else {
+                    std.debug.print("zeg upload: unexpected argument: {s}\n", .{sub});
+                    return error.UnexpectedArgument;
+                }
+            }
+            const file_arg = file orelse {
+                std.debug.print(
+                    "zeg upload: missing FILE\n" ++
+                        "  usage: zeg upload <FILE> [<SHARE-URL>] [--token TOKEN] [--ca-cert FILE] [--insecure]\n",
+                    .{},
+                );
+                return error.MissingArgument;
+            };
+            opts.mode = .{ .upload = .{
+                .file = file_arg,
+                .url = url,
+                .token = token,
+                .ca_cert = ca_cert,
+                .insecure = insecure,
+            } };
         } else if (std.mem.eql(u8, arg, "web")) {
             var cargs = CliSubArgs{};
             while (args_iter.next()) |sub| {
@@ -7278,6 +7483,7 @@ fn mainInner(alloc: std.mem.Allocator, minimal: std.process.Init.Minimal) !void 
         // exit 2 (like clap/zeg) instead of dumping an error + stack trace.
         switch (err) {
             error.MissingValue,
+            error.MissingArgument,
             error.ConflictingFlags,
             error.UnknownOption,
             error.InvalidPort,
@@ -8308,6 +8514,9 @@ fn mainInner(alloc: std.mem.Allocator, minimal: std.process.Init.Minimal) !void 
         .cli_web_session => |a| {
             try runWebSessionChannel(alloc, exe_name, opts, a);
         },
+        .upload => |up| {
+            runUpload(alloc, opts, up);
+        },
         .cli_web => |a| {
             // `zeg web --status`: **read-only**. It reports the gateway address
             // and, for every live (active or detached) session, whether that
@@ -8973,6 +9182,28 @@ test "zeg main options 子命令解析" {
     try std.testing.expectEqualStrings("work", opts_short.session_name.?);
     // `zeg options` forwards the raw value; the server canonicalizes it.
     try std.testing.expectEqualStrings("no", opts_short.mode.cli_options.option_value.?);
+}
+
+test "zeg main parseArgs upload 位置/选项参数" {
+    const alloc = std.testing.allocator;
+    const argv = [_][*:0]const u8{ "zeg", "upload", "report.log", "https://zeg.example.com/user/alice/?session=dev#token=tok" };
+    var iter = std.process.Args.Iterator.init(.{ .vector = &argv });
+    defer iter.deinit();
+    _ = iter.next();
+    const opts = try parseArgs(alloc, &iter);
+    try std.testing.expect(opts.mode == .upload);
+    try std.testing.expectEqualStrings("report.log", opts.mode.upload.file);
+    try std.testing.expectEqualStrings("https://zeg.example.com/user/alice/?session=dev#token=tok", opts.mode.upload.url.?);
+
+    const argv_no_url = [_][*:0]const u8{ "zeg", "upload", "--session", "work", "file.txt" };
+    var iter_no_url = std.process.Args.Iterator.init(.{ .vector = &argv_no_url });
+    defer iter_no_url.deinit();
+    _ = iter_no_url.next();
+    const opts_no_url = try parseArgs(alloc, &iter_no_url);
+    try std.testing.expect(opts_no_url.mode == .upload);
+    try std.testing.expectEqualStrings("file.txt", opts_no_url.mode.upload.file);
+    try std.testing.expect(opts_no_url.mode.upload.url == null);
+    try std.testing.expectEqualStrings("work", opts_no_url.session_name.?);
 }
 
 test "zeg main parseArgs web 无动作打印帮助" {

@@ -387,7 +387,10 @@ const WsConn = struct {
         self.sock_writer.interface.flush() catch return error.WriteFailed;
     }
 
-    fn connect(allocator: std.mem.Allocator, target: *const ShareTarget, opts: *const RemoteOptions) !*WsConn {
+    /// Open the TCP/TLS transport without performing the WebSocket handshake.
+    /// `connect` and `uploadFile` share this so both honour `--ca-cert` and
+    /// `--insecure` exactly the same way.
+    fn connectStream(allocator: std.mem.Allocator, target: *const ShareTarget, opts: *const RemoteOptions) !*WsConn {
         const threaded = try allocator.create(Io.Threaded);
         threaded.* = Io.Threaded.init(allocator, .{});
         var threaded_owned = true;
@@ -478,9 +481,15 @@ const WsConn = struct {
             };
             self.tls = tls;
         }
+        return self;
+    }
+
+    fn connect(allocator: std.mem.Allocator, target: *const ShareTarget, opts: *const RemoteOptions) !*WsConn {
+        const self = try connectStream(allocator, target, opts);
+        errdefer self.destroy();
 
         var key_raw: [16]u8 = undefined;
-        io.random(&key_raw);
+        self.io.random(&key_raw);
         var key_buf: [24]u8 = undefined;
         const key = std.base64.standard.Encoder.encode(&key_buf, &key_raw);
 
@@ -661,6 +670,136 @@ const WsConn = struct {
         _ = C.shutdown(self.stream.socket.handle, 2);
     }
 };
+
+pub const UploadOutcome = struct {
+    status: u16,
+    body: []u8,
+
+    pub fn deinit(self: *UploadOutcome, allocator: std.mem.Allocator) void {
+        allocator.free(self.body);
+        self.* = undefined;
+    }
+};
+
+/// Validate the remote file name with the same rules as the gateway's
+/// `files/<session>/<name>` endpoint.
+fn isValidUploadName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 255) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    if (!std.unicode.utf8ValidateSlice(name)) return false;
+    for (name) |c| {
+        if (c == '/' or c == '\\' or c == 0) return false;
+        if (c < 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
+/// Path for `PUT <base>/files/<session>/<name>`; exposed for tests.
+fn uploadRequestPathAlloc(
+    allocator: std.mem.Allocator,
+    target: *const ShareTarget,
+    name: []const u8,
+) ![]u8 {
+    const session_enc = try percentEncodeAlloc(allocator, target.session);
+    defer allocator.free(session_enc);
+    const name_enc = try percentEncodeAlloc(allocator, name);
+    defer allocator.free(name_enc);
+    return std.fmt.allocPrint(allocator, "{s}/files/{s}/{s}", .{ target.base_path, session_enc, name_enc });
+}
+
+/// Upload `file_path` to the session's gateway file store. The remote name is
+/// always the local basename (no override flag). `opts.url` is a share URL
+/// with the session token in the fragment/query or `opts.token`.
+pub fn uploadFile(
+    allocator: std.mem.Allocator,
+    opts: RemoteOptions,
+    file_path: []const u8,
+) !UploadOutcome {
+    var target = try parseShareUrl(allocator, opts.url, opts.token);
+    defer target.deinit(allocator);
+    if (std.mem.indexOfAny(u8, target.token, "\r\n") != null) return error.InvalidShareUrl;
+
+    const name = std.fs.path.basename(file_path);
+    if (!isValidUploadName(name)) return error.InvalidFileName;
+
+    const conn = try WsConn.connectStream(allocator, &target, &opts);
+    defer conn.destroy();
+    const io = conn.io;
+
+    var file = Io.Dir.cwd().openFile(io, file_path, .{}) catch return error.FileOpenFailed;
+    defer file.close(io);
+    const st = file.stat(io) catch return error.FileStatFailed;
+    if (st.kind != .file) return error.NotRegularFile;
+
+    const path = try uploadRequestPathAlloc(allocator, &target, name);
+    defer allocator.free(path);
+    const header = try std.fmt.allocPrint(allocator,
+        "PUT {s} HTTP/1.1\r\nHost: {s}\r\nX-Zeg-Token: {s}\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ path, target.host_header, target.token, st.size },
+    );
+    defer allocator.free(header);
+
+    const writer = conn.writer();
+    writer.writeAll(header) catch return error.SendFailed;
+    var file_buf: [64 * 1024]u8 = undefined;
+    var file_reader = file.reader(io, &file_buf);
+    file_reader.interface.streamExact64(writer, st.size) catch return error.SendFailed;
+    conn.flush() catch return error.SendFailed;
+
+    // Read the response head byte-by-byte so body bytes stay in the stream.
+    var head_buf: [8192]u8 = undefined;
+    var head_len: usize = 0;
+    while (head_len < head_buf.len) {
+        var one: [1]u8 = undefined;
+        const n = conn.reader().readSliceShort(&one) catch return error.ResponseReadFailed;
+        if (n != 1) return error.ResponseReadFailed;
+        head_buf[head_len] = one[0];
+        head_len += 1;
+        if (head_len >= 4 and std.mem.eql(u8, head_buf[head_len - 4 .. head_len], "\r\n\r\n")) break;
+    }
+    if (head_len < 4) return error.ResponseReadFailed;
+    const head = head_buf[0..head_len];
+
+    const first_end = std.mem.indexOf(u8, head, "\r\n") orelse return error.ResponseReadFailed;
+    const status_line = head[0..first_end];
+    const sp = std.mem.indexOfScalar(u8, status_line, ' ') orelse return error.ResponseReadFailed;
+    const after = status_line[sp + 1 ..];
+    const code_end = std.mem.indexOfScalar(u8, after, ' ') orelse after.len;
+    const status = std.fmt.parseInt(u16, after[0..code_end], 10) catch return error.ResponseReadFailed;
+
+    var content_length: ?u64 = null;
+    var lines = std.mem.splitSequence(u8, head[first_end + 2 ..], "\r\n");
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const hname = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(hname, "content-length")) continue;
+        content_length = std.fmt.parseInt(u64, std.mem.trim(u8, line[colon + 1 ..], " \t"), 10) catch null;
+    }
+
+    const body_cap: usize = 64 * 1024;
+    var body: std.ArrayList(u8) = .empty;
+    errdefer body.deinit(allocator);
+    var buf: [8192]u8 = undefined;
+    if (content_length) |cl| {
+        var remaining: usize = @intCast(@min(cl, @as(u64, body_cap)));
+        while (remaining > 0) {
+            const want = @min(remaining, buf.len);
+            const n = conn.reader().readSliceShort(buf[0..want]) catch break;
+            if (n == 0) break;
+            try body.appendSlice(allocator, buf[0..n]);
+            remaining -= n;
+        }
+    } else {
+        while (body.items.len < body_cap) {
+            const want = @min(body_cap - body.items.len, buf.len);
+            const n = conn.reader().readSliceShort(buf[0..want]) catch break;
+            if (n == 0) break;
+            try body.appendSlice(allocator, buf[0..n]);
+        }
+    }
+    return .{ .status = status, .body = try body.toOwnedSlice(allocator) };
+}
 
 fn readExactIo(reader: *Io.Reader, buf: []u8) !void {
     var total: usize = 0;
@@ -1126,6 +1265,24 @@ pub fn attachRemote(allocator: std.mem.Allocator, opts: RemoteOptions, mouse_mod
     defer shim.deinit();
 
     try session_mod.runClient(allocator, shim.socket_path, null, mouse_mode);
+}
+
+test "zeg remote uploadRequestPathAlloc 使用 base path 与编码后的文件名" {
+    const a = std.testing.allocator;
+    var t = try parseShareUrl(a, "https://zeg.example.com/user/alice/?session=dev#token=tok", null);
+    defer t.deinit(a);
+    const path = try uploadRequestPathAlloc(a, &t, "report final#1.log");
+    defer a.free(path);
+    try std.testing.expectEqualStrings("/user/alice/files/dev/report%20final%231.log", path);
+    try std.testing.expect(isValidUploadName("report final#1.log"));
+    try std.testing.expect(!isValidUploadName(".."));
+    try std.testing.expect(!isValidUploadName("a/b"));
+
+    var local = try parseShareUrl(a, "http://127.0.0.1:2010/?session=work#token=tok", null);
+    defer local.deinit(a);
+    const local_path = try uploadRequestPathAlloc(a, &local, "x.bin");
+    defer a.free(local_path);
+    try std.testing.expectEqualStrings("/files/work/x.bin", local_path);
 }
 
 test "zeg remote parseShareUrl 页面 URL 与 fragment token" {

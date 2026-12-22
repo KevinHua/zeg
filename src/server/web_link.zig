@@ -8,7 +8,7 @@
 
 const std = @import("std");
 
-pub const abi_version: u32 = 3;
+pub const abi_version: u32 = 4;
 
 // ---------------------------------------------------------------------------
 // C declarations (keep in sync with zeg-web-gateway/include/zeg_web_gateway.h)

@@ -1831,6 +1831,10 @@ pub const ScreenThread = struct {
     /// while pi streams. Identical rows are skipped entirely: a row that is
     /// never written cannot flicker.
     chrome_cache: ChromeCache = .{},
+    /// Persistent VTE render buffer. Its capacity is retained across frames so
+    /// a full-screen app streaming frames does not re-grow (and re-free) a
+    /// fresh buffer on every render. Cleared at the start of each render.
+    render_output: Output = undefined,
     /// Shared screen size (`cols`/`rows`) of the last frame. Only used to
     /// decide whether the rows below a shrunken shared screen still need
     /// erasing.
@@ -2063,6 +2067,7 @@ pub const ScreenThread = struct {
             .rename_input = .empty,
             .search_buffer = .empty,
             .clipboard_buffer = .empty,
+            .render_output = Output.init(allocator),
             .pending_layout_override = null,
             .pane_saved_modes = std.AutoHashMap(u32, utils.data.InputMode).init(allocator),
         };
@@ -2131,6 +2136,7 @@ pub const ScreenThread = struct {
         self.search_buffer.deinit(self.allocator);
         self.clipboard_buffer.deinit(self.allocator);
         self.chrome_cache.deinit(self.allocator);
+        self.render_output.deinit();
         if (self.default_cwd) |c| self.allocator.free(c);
         self.stopHintTimer();
         if (self.saved_pane_title) |t| self.allocator.free(t);
@@ -9046,8 +9052,8 @@ pub const ScreenThread = struct {
         // Publish the active chrome palette for the tab/status bar renderers.
         ui_components.setActivePalette(self.ui_palette);
 
-        var output = Output.init(self.allocator);
-        defer output.deinit();
+        var output = &self.render_output;
+        output.reset();
 
         // Whether the two chrome rows must be rewritten this frame. A row whose
         // bytes did not change is skipped (see `chrome_cache`): the tab bar and
@@ -9259,7 +9265,7 @@ pub const ScreenThread = struct {
                             try self.appendStackCycleHint(&suffix_alloc);
                         }
                         const border_color: ?u8 = self.focusBorderColor();
-                        try PaneFrame.renderFrame(&output, 0, pane_y_offset, cols, content_rows, title, stack_bar, suffix_alloc, self.cols, self.rows, border_color, &self.stack_tabs);
+                        try PaneFrame.renderFrame(output, 0, pane_y_offset, cols, content_rows, title, stack_bar, suffix_alloc, self.cols, self.rows, border_color, &self.stack_tabs);
                     }
                     break;
                 }
@@ -9398,7 +9404,7 @@ pub const ScreenThread = struct {
                             break :blk self.hoverBorderColor();
                         break :blk self.inactiveBorderColor();
                     };
-                    try PaneFrame.renderFrame(&output, rect.x, rect.y + pane_y_offset, rect.cols, rect.rows, title, stack_bar, suffix_alloc, self.cols, self.rows, border_color, &self.stack_tabs);
+                    try PaneFrame.renderFrame(output, rect.x, rect.y + pane_y_offset, rect.cols, rect.rows, title, stack_bar, suffix_alloc, self.cols, self.rows, border_color, &self.stack_tabs);
                 }
             }
         }
@@ -9543,7 +9549,7 @@ pub const ScreenThread = struct {
                     self.hoverBorderColor()
                 else
                     self.inactiveBorderColor();
-                try PaneFrame.renderFrame(&output, fp.x, fp.y + pane_y_offset, pane_cols, pane_rows, frame_title, null, scroll_suffix, self.cols, self.rows, border_color, null);
+                try PaneFrame.renderFrame(output, fp.x, fp.y + pane_y_offset, pane_cols, pane_rows, frame_title, null, scroll_suffix, self.cols, self.rows, border_color, null);
             }
         }
 
@@ -9573,7 +9579,7 @@ pub const ScreenThread = struct {
                 .flash_inverse = self.tab_flash_count > 0 and self.tab_flash_count % 2 == 1,
             };
             const row_start = output.buffer.items.len;
-            try tab_bar.renderToOutput(&output, cols);
+            try tab_bar.renderToOutput(output, cols);
             // Same row as the previous frame? Drop it again: rewriting an
             // unchanged row is pure repaint churn (see `chrome_cache`).
             const rendered = output.buffer.items[row_start..];
@@ -9589,6 +9595,9 @@ pub const ScreenThread = struct {
         // Status bar at the bottom
         var status_cursor_col: ?usize = null;
         {
+            // Resolve once per frame: the sticky-modifier fields below each
+            // checked the whole client map independently.
+            const has_web = self.hasWebClient();
             var status_bar = StatusBar{
                 .mode = @tagName(self.mode),
                 .tab_name = tab.name,
@@ -9609,10 +9618,10 @@ pub const ScreenThread = struct {
                 .flash_title = menuFlashOn(self.menu_flash_start_ms, self.menu_title_flash_until_ms, render_now_ms),
                 // Sticky modifier toggles are only meaningful for web clients
                 // (soft keyboards have no Ctrl/Alt keys).
-                .sticky_ctrl = self.web_sticky_ctrl and self.hasWebClient(),
-                .sticky_alt = self.web_sticky_alt and self.hasWebClient(),
-                .sticky_shift = self.web_sticky_shift and self.hasWebClient(),
-                .sticky_modifiers_available = self.hasWebClient(),
+                .sticky_ctrl = self.web_sticky_ctrl and has_web,
+                .sticky_alt = self.web_sticky_alt and has_web,
+                .sticky_shift = self.web_sticky_shift and has_web,
+                .sticky_modifiers_available = has_web,
                 // A click on the ` CTRL + ` prefix / collapsed `ALT +` token
                 // expands that side of the bar for a few seconds (see
                 // STATUS_EXPAND_MS).
@@ -9628,7 +9637,7 @@ pub const ScreenThread = struct {
                 status_cursor_col = status_bar.inputCursorColumn(cols);
             } else {
                 const row_start = output.buffer.items.len;
-                status_cursor_col = try status_bar.renderToOutput(&output, rows, cols);
+                status_cursor_col = try status_bar.renderToOutput(output, rows, cols);
                 // Skipping the write keeps every clickable span published (the
                 // layout was just rebuilt above) while leaving the row untouched.
                 const rendered = output.buffer.items[row_start..];

@@ -233,14 +233,47 @@ const ClientFdState = struct {
     }
 
     /// Length-prefix + JSON-encode `msg` into one owned buffer.
+    ///
+    /// Render frames skip JSON entirely: their content is raw VTE bytes that
+    /// would otherwise be scanned and control-escaped (`\x1b` -> `\u001b`) on
+    /// every frame, both here and when the client parses it. They are sent as
+    /// a binary frame instead — one allocation, one `@memcpy`, no escaping.
     fn frame(self: *ClientFdState, msg: ServerToClientMsg) ?[]u8 {
+        if (msg == .render) return self.frameRender(msg.render);
+        return self.frameJson(msg);
+    }
+
+    /// Serialize the JSON message straight into a buffer whose first 4 bytes
+    /// are the length prefix: a single allocation and no intermediate JSON
+    /// string (the old path allocated the JSON string, then allocated the
+    /// frame and copied into it).
+    fn frameJson(self: *ClientFdState, msg: ServerToClientMsg) ?[]u8 {
         const allocator = self.allocator;
-        const json_str = std.json.Stringify.valueAlloc(allocator, msg, .{}) catch return null;
-        defer allocator.free(json_str);
-        const total = 4 + json_str.len;
+        var list = std.ArrayList(u8).empty;
+        list.appendNTimes(allocator, 0, 4) catch return null;
+        var aw = std.Io.Writer.Allocating.fromArrayList(allocator, &list);
+        std.json.Stringify.value(msg, .{}, &aw.writer) catch {
+            aw.deinit();
+            return null;
+        };
+        const owned = aw.toOwnedSlice() catch {
+            aw.deinit();
+            return null;
+        };
+        std.mem.writeInt(u32, owned[0..4], @intCast(owned.len), .little);
+        return owned;
+    }
+
+    /// Build a binary render frame: `[u32 len][tag][u16 cols][u16 rows][bytes]`.
+    fn frameRender(self: *ClientFdState, r: utils.ipc.server_to_client.RenderMsg) ?[]u8 {
+        const allocator = self.allocator;
+        const total = 4 + 1 + 2 + 2 + r.content.len;
         const buf = allocator.alloc(u8, total) catch return null;
         std.mem.writeInt(u32, buf[0..4], @intCast(total), .little);
-        @memcpy(buf[4..], json_str);
+        buf[4] = utils.ipc.framing.render_frame_tag;
+        std.mem.writeInt(u16, buf[5..7], r.cols, .little);
+        std.mem.writeInt(u16, buf[7..9], r.rows, .little);
+        @memcpy(buf[9..], r.content);
         return buf;
     }
 
@@ -286,17 +319,31 @@ const ClientFdState = struct {
         self.enqueueOwned(client_id, framed);
     }
 
-    /// Frame `msg` once, then enqueue an owned copy for every registered client.
+    /// Frame `msg` once, then enqueue it for every registered client.
+    ///
+    /// A single attached client takes the framed buffer directly (no copy);
+    /// this is the common case for one terminal watching a session and saves
+    /// one full-frame `dupe` per render.
     fn sendToAll(self: *ClientFdState, msg: ServerToClientMsg) void {
         const framed = self.frame(msg) orelse return;
-        defer self.allocator.free(framed);
         self.mutex.lock();
         defer self.mutex.unlock();
         var it = self.map.valueIterator();
-        while (it.next()) |connp| {
+        const first = it.next() orelse {
+            self.allocator.free(framed);
+            return;
+        };
+        if (it.next() == null) {
+            self.enqueueToConnLocked(first.*, framed);
+            return;
+        }
+        // Two or more clients: hand each a private copy.
+        var all = self.map.valueIterator();
+        while (all.next()) |connp| {
             const copy = self.allocator.dupe(u8, framed) catch continue;
             self.enqueueToConnLocked(connp.*, copy);
         }
+        self.allocator.free(framed);
     }
 
     /// Append every registered client id to `out`.
@@ -2781,9 +2828,28 @@ test "zeg server server render 管线：ServerInstruction.render → 客户端 f
     const m = Cio.read(sv[0], payload.ptr, payload_len);
     try std.testing.expect(m == payload_len);
 
-    // Parse the JSON and verify render content
-    const parsed = try std.json.parseFromSlice(utils.ipc.ServerToClientMsg, std.testing.allocator, payload, .{});
-    defer parsed.deinit();
-    try std.testing.expect(parsed.value == .render);
-    try std.testing.expect(parsed.value.render.content.len > 0);
+    // Render frames are framed as binary (not JSON): tag + cols + rows + bytes.
+    try std.testing.expect(utils.ipc.framing.isRenderFrame(payload));
+    const r = utils.ipc.framing.decodeRenderFrame(payload);
+    try std.testing.expectEqualStrings("\x1b[HHello Render!", r.content);
+    try std.testing.expectEqual(@as(u16, 0), r.cols);
+    try std.testing.expectEqual(@as(u16, 0), r.rows);
+}
+
+test "zeg server server frame 二进制 render 帧布局" {
+    var fs = ClientFdState.init(std.testing.allocator);
+    defer fs.deinit();
+
+    const framed = fs.frame(.{ .render = .{ .content = "hi\x1b", .cols = 180, .rows = 51 } }) orelse return error.NoFrame;
+    defer std.testing.allocator.free(framed);
+
+    // [u32 total][0x01][u16 cols][u16 rows][content]
+    try std.testing.expectEqual(@as(usize, 4 + 1 + 2 + 2 + 3), framed.len);
+    try std.testing.expectEqual(@as(u32, @intCast(framed.len)), std.mem.readInt(u32, framed[0..4], .little));
+    const payload = framed[4..];
+    try std.testing.expect(utils.ipc.framing.isRenderFrame(payload));
+    const r = utils.ipc.framing.decodeRenderFrame(payload);
+    try std.testing.expectEqual(@as(u16, 180), r.cols);
+    try std.testing.expectEqual(@as(u16, 51), r.rows);
+    try std.testing.expectEqualStrings("hi\x1b", r.content);
 }

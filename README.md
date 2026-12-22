@@ -7,7 +7,7 @@ bindings — but a much smaller dependency footprint and a single self-contained
 binary. See the [zeg homepage](https://zeg.joey.net.cn/) for more.
 
 ```
-zeg 0.1.0 — A tiny terminal multiplexer, made with Zig and built for ease.
+zeg — A tiny terminal multiplexer, made with Zig and built for ease.
 ```
 
 ## Highlights

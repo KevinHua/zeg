@@ -1,10 +1,9 @@
 //! Remote session attach over the web gateway's WebSocket channel (F2).
 //!
 //! `zeg attach <share-url>` runs a local Unix-socket shim that speaks the
-//! normal `[u32 len][JSON]` IPC framing to the existing client and translates
-//! each JSON payload to/from WebSocket text frames on the gateway's `/ws/...`
-//! endpoint. The gateway is untouched: it already exposes the local IPC
-//! protocol over WS.
+//! normal `[u32 len][...]` IPC framing to the existing client: JSON messages
+//! ride WebSocket text frames, and binary render frames (raw VTE bytes) ride
+//! WebSocket binary frames on the gateway's `/ws/...` endpoint.
 //!
 //! Remote render payloads are filtered by default (OSC/DCS/APC/PM/SOS and
 //! risky private modes are dropped) before they reach the local terminal;
@@ -51,6 +50,8 @@ const SockAddrUnix = extern struct {
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const max_ws_message: usize = 4 * 1024 * 1024;
 const max_local_frame: usize = 1024 * 1024;
+// Binary render frame tag (keep in sync with src/utils/ipc/framing.zig).
+const render_frame_tag: u8 = 0x01;
 
 pub const RemoteOptions = struct {
     url: []const u8,
@@ -348,6 +349,13 @@ fn csiAllowed(final: u8, params: []const u8) bool {
 // WebSocket connection
 // ---------------------------------------------------------------------------
 
+/// A single WebSocket message: text (opcode 0x01, JSON) or binary (opcode
+/// 0x02, render frame). `payload` is owned by the caller.
+const WsMessage = struct {
+    opcode: u8,
+    payload: []u8,
+};
+
 const WsConn = struct {
     allocator: std.mem.Allocator,
     io: Io,
@@ -614,10 +622,11 @@ const WsConn = struct {
         self.rawWriteFrame(0x08, &.{}) catch {};
     }
 
-    fn readMessageFin(self: *WsConn, allocator: std.mem.Allocator) ![]u8 {
+    fn readMessageFin(self: *WsConn, allocator: std.mem.Allocator) !WsMessage {
         var assembled: std.ArrayList(u8) = .empty;
         errdefer assembled.deinit(allocator);
         var started = false;
+        var msg_opcode: u8 = 0;
         while (true) {
             var hdr: [2]u8 = undefined;
             try readExactIo(self.reader(), &hdr);
@@ -646,16 +655,17 @@ const WsConn = struct {
                 }
             }
             switch (opcode) {
-                0x01 => {
+                0x01, 0x02 => {
                     if (started) return error.ProtocolError;
                     started = true;
+                    msg_opcode = opcode;
                     try assembled.appendSlice(allocator, payload);
-                    if (fin) return assembled.toOwnedSlice(allocator);
+                    if (fin) return .{ .opcode = msg_opcode, .payload = try assembled.toOwnedSlice(allocator) };
                 },
                 0x00 => {
                     if (!started) return error.ProtocolError;
                     try assembled.appendSlice(allocator, payload);
-                    if (fin) return assembled.toOwnedSlice(allocator);
+                    if (fin) return .{ .opcode = msg_opcode, .payload = try assembled.toOwnedSlice(allocator) };
                 },
                 0x08 => return error.ConnectionClosed,
                 0x09 => self.sendPong(payload),
@@ -886,6 +896,28 @@ fn filterServerPayload(
     return out;
 }
 
+/// Sanitize a binary render frame `[0x01][u16 cols][u16 rows][content]`.
+/// The content is filtered exactly like the JSON render path (unless
+/// `trust_remote`); the frame is re-emitted as binary, same layout.
+fn sanitizeRenderFrame(
+    allocator: std.mem.Allocator,
+    payload: []const u8,
+    trust_remote: bool,
+) !?[]u8 {
+    if (payload.len < 5 or payload[0] != render_frame_tag) return try allocator.dupe(u8, payload);
+    if (trust_remote) return try allocator.dupe(u8, payload);
+    const cols = std.mem.readInt(u16, payload[1..3], .little);
+    const rows = std.mem.readInt(u16, payload[3..5], .little);
+    const clean = try sanitizeAnsi(allocator, payload[5..]);
+    defer allocator.free(clean);
+    const out = try allocator.alloc(u8, 5 + clean.len);
+    out[0] = render_frame_tag;
+    std.mem.writeInt(u16, out[1..3], cols, .little);
+    std.mem.writeInt(u16, out[3..5], rows, .little);
+    @memcpy(out[5..], clean);
+    return out;
+}
+
 const Bridge = struct {
     allocator: std.mem.Allocator,
     ws: *WsConn,
@@ -1075,18 +1107,29 @@ const ReaderThreadCtx = struct {
 fn remoteReaderThread(ctx: *ReaderThreadCtx) void {
     const b = ctx.bridge;
     while (!b.stop.load(.acquire)) {
-        const payload = b.ws.readMessageFin(b.allocator) catch {
+        const frame = b.ws.readMessageFin(b.allocator) catch {
             _ = C.shutdown(ctx.local_fd, 2);
             return;
         };
-        defer b.allocator.free(payload);
-        if (extractDownloadPath(b.allocator, payload)) |path| {
+        defer b.allocator.free(frame.payload);
+
+        // Binary render frame (raw VTE bytes): sanitize and re-emit as binary.
+        if (frame.opcode == 0x02) {
+            const out = sanitizeRenderFrame(b.allocator, frame.payload, b.trust_remote) catch null;
+            if (out) |o| {
+                defer b.allocator.free(o);
+                if (!writeLocalFrame(b.allocator, ctx.local_fd, o)) return;
+            }
+            continue;
+        }
+
+        if (extractDownloadPath(b.allocator, frame.payload)) |path| {
             defer b.allocator.free(path);
             b.startDownload(path);
             continue;
         }
         var read_only_seen = false;
-        const filtered = filterServerPayload(b.allocator, payload, b.trust_remote, &read_only_seen) catch null;
+        const filtered = filterServerPayload(b.allocator, frame.payload, b.trust_remote, &read_only_seen) catch null;
         if (filtered) |out| {
             defer b.allocator.free(out);
             if (!writeLocalFrame(b.allocator, ctx.local_fd, out)) return;
@@ -1346,6 +1389,30 @@ test "zeg remote filterServerPayload 只替换 render content" {
     const ro_out = try filterServerPayload(a, "{\"read_only\":true}", false, &ro);
     try std.testing.expect(ro_out == null);
     try std.testing.expect(ro);
+}
+
+test "zeg remote sanitizeRenderFrame 过滤二进制 render 帧内容" {
+    const a = std.testing.allocator;
+    const content = "\x1b[31mred\x1b[0m\x1b]52;c;QQ==\x07";
+    var frame: [5 + content.len]u8 = undefined;
+    frame[0] = render_frame_tag;
+    std.mem.writeInt(u16, frame[1..3], 180, .little);
+    std.mem.writeInt(u16, frame[3..5], 51, .little);
+    @memcpy(frame[5..], content);
+
+    const out = (try sanitizeRenderFrame(a, &frame, false)).?;
+    defer a.free(out);
+    try std.testing.expectEqual(@as(u8, render_frame_tag), out[0]);
+    try std.testing.expectEqual(@as(u16, 180), std.mem.readInt(u16, out[1..3], .little));
+    try std.testing.expectEqual(@as(u16, 51), std.mem.readInt(u16, out[3..5], .little));
+    // SGR survives, the OSC 52 clipboard set is dropped.
+    try std.testing.expect(std.mem.indexOf(u8, out[5..], "\x1b[31m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out[5..], "52;c") == null);
+
+    // trust_remote passes the frame through untouched.
+    const passthrough = (try sanitizeRenderFrame(a, &frame, true)).?;
+    defer a.free(passthrough);
+    try std.testing.expectEqualStrings(&frame, passthrough);
 }
 
 test "zeg remote websocket shim 端到端（伪网关）" {

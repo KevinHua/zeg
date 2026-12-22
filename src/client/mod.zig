@@ -1,6 +1,7 @@
 /// Client — connects to server, sends input, renders output.
 const std = @import("std");
 const builtin = @import("builtin");
+const utils = @import("utils");
 
 pub const testing = std.testing;
 
@@ -141,6 +142,19 @@ pub fn startInteractiveClient(allocator: std.mem.Allocator, socket_path: []const
                     return err;
                 };
                 defer allocator.free(payload);
+
+                // Render frames arrive as binary (raw VTE bytes, not JSON).
+                if (utils.ipc.framing.isRenderFrame(payload)) {
+                    const r = utils.ipc.framing.decodeRenderFrame(payload);
+                    // Never paint a frame that is bigger than this terminal
+                    // (see `ClientSession.shouldDropFrame`): it would wrap
+                    // the pane's bottom border and the status bar onto the
+                    // row below.
+                    if (!client_session.shouldDropFrame(r.cols, r.rows)) {
+                        client_session.writeStdout(r.content);
+                    }
+                    continue;
+                }
 
                 const parsed = std.json.parseFromSliceLeaky(
                     session.ServerToClientMsg,

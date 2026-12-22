@@ -83,6 +83,51 @@ pub fn decodeServerToClientMsg(allocator: std.mem.Allocator, json_bytes: []const
     return parsed.value;
 }
 
+// ---------------------------------------------------------------------------
+// Binary render frames
+// ---------------------------------------------------------------------------
+
+/// First payload byte of a binary render frame. A JSON message always starts
+/// with `{` (0x7B), so this tag can never collide with a JSON message. The
+/// rest of the payload is `[u16 cols][u16 rows][raw content]`.
+pub const render_frame_tag: u8 = 0x01;
+
+/// True when `payload` is a binary render frame rather than a JSON message.
+pub fn isRenderFrame(payload: []const u8) bool {
+    return payload.len >= 5 and payload[0] == render_frame_tag;
+}
+
+/// Decode a binary render frame. The returned `content` is a slice directly
+/// into `payload` (no copy): the caller must keep `payload` alive until it is
+/// done writing `content`. Caller guarantees `isRenderFrame(payload)`.
+pub fn decodeRenderFrame(payload: []const u8) server_to_client.RenderMsg {
+    return .{
+        .cols = std.mem.readInt(u16, payload[1..3], .little),
+        .rows = std.mem.readInt(u16, payload[3..5], .little),
+        .content = payload[5..],
+    };
+}
+
+test "zeg utils ipc framing binary render frame 识别与解码" {
+    const content = "\x1b[Hhi\x1b\x00";
+    // [tag][u16 cols][u16 rows][content]
+    var buf: [5 + content.len]u8 = undefined;
+    buf[0] = render_frame_tag;
+    std.mem.writeInt(u16, buf[1..3], 180, .little);
+    std.mem.writeInt(u16, buf[3..5], 51, .little);
+    @memcpy(buf[5..], content);
+
+    try std.testing.expect(isRenderFrame(&buf));
+    const r = decodeRenderFrame(&buf);
+    try std.testing.expectEqual(@as(u16, 180), r.cols);
+    try std.testing.expectEqual(@as(u16, 51), r.rows);
+    try std.testing.expectEqualStrings(content, r.content);
+
+    // A JSON message (starts with '{') is never mistaken for a render frame.
+    try std.testing.expect(!isRenderFrame("{\"render\":1}"));
+    try std.testing.expect(!isRenderFrame(""));
+}
+
 // ===========================================================================
 // Tests
 // ===========================================================================

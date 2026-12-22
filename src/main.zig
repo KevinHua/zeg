@@ -6141,7 +6141,15 @@ test "zeg cli querySessionStatus 跳过 render 帧取到 conn_status" {
             const req = std.heap.page_allocator.alloc(u8, len - 4) catch return;
             defer std.heap.page_allocator.free(req);
             if (!readAll(conn, req)) return;
-            writeFrame(conn, "{\"render\":{\"content\":\"x\"}}");
+            // A live session pushes a render frame to every new connection;
+            // the real server sends it as a binary frame now. It must be
+            // skipped (not JSON-parsed) before the conn_status reply.
+            var render_body: [6]u8 = undefined;
+            render_body[0] = utils.ipc.framing.render_frame_tag;
+            std.mem.writeInt(u16, render_body[1..3], 0, .little); // cols
+            std.mem.writeInt(u16, render_body[3..5], 0, .little); // rows
+            render_body[5] = 'x';
+            writeFrame(conn, &render_body);
             writeFrame(conn, "{\"conn_status\":{\"client_count\":3,\"title\":\"dev\"}}");
         }
     };

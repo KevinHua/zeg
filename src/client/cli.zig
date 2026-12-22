@@ -82,6 +82,16 @@ pub fn startCliClient(allocator: std.mem.Allocator, socket_path: []const u8, msg
         };
         defer allocator.free(payload);
 
+        // Render frames arrive as binary (raw VTE bytes, not JSON).
+        if (Frame.isRenderFrame(payload)) {
+            const r = Frame.decodeRenderFrame(payload);
+            // Watch clients stream the UI; control clients (web
+            // start/stop, options) only want their response, not a full
+            // screen dump.
+            if (print_renders) writeStdout(r.content);
+            continue;
+        }
+
         const parsed = std.json.parseFromSlice(
             ServerToClientMsg,
             allocator,

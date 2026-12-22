@@ -924,6 +924,22 @@ pub fn runClient(allocator: std.mem.Allocator, socket_path: []const u8, session_
             };
             defer session.allocator.free(payload);
 
+            // Render frames arrive as binary (not JSON): their content is raw
+            // VTE bytes that JSON-escaping would bloat and slow down on every
+            // frame. Decode directly and skip the JSON parse entirely.
+            if (Frame.isRenderFrame(payload)) {
+                const r = Frame.decodeRenderFrame(payload);
+                if (session.shouldDropRender() or session.shouldDropFrame(r.cols, r.rows)) {
+                    log("Client render dropped: frame {d}x{d} ({d} bytes)", .{ r.cols, r.rows, r.content.len });
+                } else {
+                    log("Client render len={d}", .{r.content.len});
+                    const before = r.content.len;
+                    writeStdout(r.content);
+                    log("Client render wrote {d} bytes to stdout", .{before});
+                }
+                continue;
+            }
+
             log("Client: received {d} bytes from server socket", .{payload.len});
             var parsed = std.json.parseFromSlice(
                 ServerToClientMsg,

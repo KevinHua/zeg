@@ -73,7 +73,12 @@ const SIGKILL: i32 = 9;
 const SIGINT: i32 = 2;
 
 /// Max bytes to read per reader-thread iteration.
-const READ_BUF_SIZE: usize = 4096;
+///
+/// Larger than the kernel PTY's typical burst size so a streaming full-screen
+/// app (cmatrix, vim, pi) is read in fewer, larger chunks: each read also
+/// allocates an owned copy for the screen thread, so fewer reads means fewer
+/// heap allocations in the hot path.
+const READ_BUF_SIZE: usize = 16384;
 
 // ---------------------------------------------------------------------------
 // Public types

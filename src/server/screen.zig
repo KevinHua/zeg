@@ -9870,9 +9870,14 @@ pub const ScreenThread = struct {
                                 chars = l;
                             }
                         }
-                        const row_start = output.buffer.items.len;
+                        // Never elide a floating row through the pane-row
+                        // cache. Tiled pane frames (and changed content rows,
+                        // plus lower floating panes) are painted earlier in
+                        // the same frame; if the cached floating row were
+                        // skipped, those borders/content would remain visible
+                        // inside the popup. Repaint every visible content row
+                        // so the floating pane stays opaque.
                         try appendFloatingContentRow(&output.buffer, output.allocator, chars, y, content_x, clear_cols);
-                        try self.finishCachedRow(output, row_start, rowCacheKey(pane.id, display_row));
                     }
                 }
 
@@ -12987,4 +12992,46 @@ test "zeg server screen 未变化的窗格内容行不重画" {
     defer std.testing.allocator.free(back);
     try std.testing.expect(std.mem.indexOf(u8, back, "LEFT_BETA") != null);
     try std.testing.expect(std.mem.indexOf(u8, back, "RIGHT_STABLE") != null);
+}
+
+test "zeg server screen 浮动窗格内容行每帧重画避免下方边框透出" {
+    const tbus = @import("thread_bus.zig");
+    const ServerInstruction = tbus.ServerInstruction;
+    var screen_ch = tbus.Channel(ScreenInstruction).init(std.testing.allocator);
+    defer screen_ch.deinit();
+    var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
+    defer server_ch.deinit();
+    const senders = tbus.ThreadSenders{
+        .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
+    };
+    var st = ScreenThread.init(std.testing.allocator, Bus(ScreenInstruction).init(&screen_ch, senders), "float-opaque");
+    defer st.deinit();
+    st.cols = 80;
+    st.rows = 24;
+    try st.tab_manager.newTabWithPane(80, 24 - CHROME_HEIGHT, "");
+    const tab = st.tab_manager.activeTab().?;
+    const tiled_id = tab.getActivePane().?.id;
+
+    // Floating pane overlapping the tiled pane, focused so the renderer keeps
+    // the unpinned popup visible.
+    const float_id = st.tab_manager.allocatePaneId();
+    try tab.newFloatingPane(40, 10, 5, 2, float_id);
+    tab.active_pane_id = float_id;
+    const float_pane = &tab.floating_grid.panes.items[0].pane;
+    float_pane.processBytes("FLOAT_KEEP\r\n");
+
+    tab.getPane(tiled_id).?.processBytes("TILED_ONE\r\n");
+    const frame1 = try renderFresh(&st, &server_ch);
+    defer std.testing.allocator.free(frame1);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "FLOAT_KEEP") != null);
+
+    // Tiled pane frames are repainted every frame (and changed content rows
+    // are re-emitted) before the popup. With the floating content unchanged,
+    // the cached row would be skipped and the tiled borders/content would show
+    // inside the floating pane; it must be re-emitted every frame.
+    tab.getPane(tiled_id).?.processBytes("TILED_TWO\r\n");
+    const frame2 = try renderFresh(&st, &server_ch);
+    defer std.testing.allocator.free(frame2);
+    try std.testing.expect(std.mem.indexOf(u8, frame2, "TILED_TWO") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame2, "FLOAT_KEEP") != null);
 }

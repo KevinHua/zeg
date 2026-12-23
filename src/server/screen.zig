@@ -1798,8 +1798,6 @@ pub const ScreenThread = struct {
     clipboard_buffer: std.ArrayList(u8),
     /// Saved pane title to restore when exiting search mode.
     saved_pane_title: ?[]const u8 = null,
-    /// Per-pane saved mode — each pane remembers its mode across focus switches.
-    pane_saved_modes: std.AutoHashMap(u32, utils.data.InputMode),
     /// Set to true when the last pane exits and all clients disconnect.
     /// On the next client reconnect (terminal_resize), the screen will
     /// lazily spawn a new PTY shell for the active pane.
@@ -2083,7 +2081,6 @@ pub const ScreenThread = struct {
             .pane_row_cache = std.AutoHashMap(u64, []u8).init(allocator),
             .render_output = Output.init(allocator),
             .pending_layout_override = null,
-            .pane_saved_modes = std.AutoHashMap(u32, utils.data.InputMode).init(allocator),
         };
     }
 
@@ -2145,7 +2142,6 @@ pub const ScreenThread = struct {
         if (self.pending_layout_override) |d| self.allocator.free(d);
         self.plugin_loading_stages.deinit();
         self.background_plugin_subscriptions.deinit();
-        self.pane_saved_modes.deinit();
         self.rename_input.deinit(self.allocator);
         self.search_buffer.deinit(self.allocator);
         self.clipboard_buffer.deinit(self.allocator);
@@ -2482,8 +2478,9 @@ pub const ScreenThread = struct {
                         if (p.pane_role) |role| self.allocator.free(role);
                         return;
                     }
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
-                    self.saveModeToActivePane();
                     self.suppress_floating_hide = true;
                     const pane_id = self.tab_manager.allocatePaneId();
                     const pane = self.allocator.create(TerminalPane) catch return;
@@ -2516,6 +2513,7 @@ pub const ScreenThread = struct {
                         if (p.pane_role) |role| self.allocator.free(role);
                         return;
                     };
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
                     // Runtime-spawned panes (the Ctrl+e explorer) can register a
                     // stable role, mirroring layout `role="..."` panes.
                     if (p.pane_role) |role| tab.setRole(role, pane_id);
@@ -2572,8 +2570,9 @@ pub const ScreenThread = struct {
             .edit_file => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
                     if (self.paneLimitReached(tab)) return;
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
-                    self.saveModeToActivePane();
                     self.suppress_floating_hide = true;
                     const pane_id = self.tab_manager.allocatePaneId();
                     const pane = self.allocator.create(TerminalPane) catch return;
@@ -2586,6 +2585,7 @@ pub const ScreenThread = struct {
                     else
                         null;
                     tab.newPane(pane, dir) catch return;
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
                     // Recompute BSP layout so the new pane gets its position/size.
                     tab.resize(self.cols, pane_rows);
                     // Notify ALL panes' PTY child processes of their new dimensions.
@@ -2638,7 +2638,6 @@ pub const ScreenThread = struct {
                     // duplicate editor.
                     if (p.open_path) |path| {
                         if (self.findPaneEditingFile(path)) |existing| {
-                            self.saveModeToActivePane();
                             self.focusPaneById(existing);
                             return;
                         }
@@ -2657,6 +2656,8 @@ pub const ScreenThread = struct {
                             stack_target = id;
                         }
                     }
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     self.suppress_floating_hide = true;
                     const pane_id = self.tab_manager.allocatePaneId();
                     const pane = self.allocator.create(TerminalPane) catch return;
@@ -2685,6 +2686,7 @@ pub const ScreenThread = struct {
                         }
                         try tab.newPane(pane, .right);
                     }
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
                     // Recompute BSP layout for all panes
                     tab.resize(self.cols, pane_rows);
                     // Notify ALL panes' PTY child processes of their new dimensions
@@ -2725,11 +2727,14 @@ pub const ScreenThread = struct {
             },
             .new_terminal_pane_from_plugin => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     const pane_id = self.tab_manager.allocatePaneId();
                     const pane = self.allocator.create(TerminalPane) catch return;
                     const pane_rows = if (self.rows > CHROME_HEIGHT) self.rows - CHROME_HEIGHT else 1;
                     pane.* = TerminalPane.init(self.allocator, pane_id, self.cols, pane_rows) catch return;
                     tab.newPane(pane, null) catch return;
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
                     tab.resize(self.cols, pane_rows);
                     // Notify ALL panes' PTYs about their new dimensions.
                     {
@@ -2833,54 +2838,70 @@ pub const ScreenThread = struct {
                 _ = self.getOrCreateClient(p.client_id);
                 self.renderToBus() catch {};
             },
-            // Moving focus between panes must NOT change the input mode.
-            // Like zeg, the current mode (Pane/Resize/...) is kept so the
-            // user can keep navigating with h/j/k/l until they explicitly
-            // leave the mode. (Restoring per-pane modes here made focus
-            // movement fall back to the first-level menu/normal mode.)
-            .move_focus_left => {
+            // Navigation menus (PANE/RESIZE/MOVE/TAB/TMUX) survive a focus
+            // move so repeated h/j/k/l keeps working; pane-bound menus such as
+            // SCROLL/SEARCH/COPY do not (see settleModeAfterFocusChange).
+            .move_focus_left => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
                     tab.moveFocus(.left);
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 }
                 self.renderToBus() catch {};
             },
-            .move_focus_down => {
+            .move_focus_down => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
                     tab.moveFocus(.down);
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 }
                 self.renderToBus() catch {};
             },
-            .move_focus_up => {
+            .move_focus_up => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
                     tab.moveFocus(.up);
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 }
                 self.renderToBus() catch {};
             },
-            .move_focus_right => {
+            .move_focus_right => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
                     tab.moveFocus(.right);
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 }
                 self.renderToBus() catch {};
             },
-            .move_focus_left_or_previous_tab => {
+            .move_focus_left_or_previous_tab => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
                     if (!tab.moveFocusDirectional(.left)) {
                         self.tab_manager.previousTab();
                     }
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 }
                 self.renderToBus() catch {};
             },
-            .move_focus_right_or_next_tab => {
+            .move_focus_right_or_next_tab => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
                     if (!tab.moveFocusDirectional(.right)) {
                         self.tab_manager.nextTab();
                     }
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 }
                 self.renderToBus() catch {};
             },
@@ -3238,10 +3259,11 @@ pub const ScreenThread = struct {
                     } else {
                         // Focus the existing explorer, promoting it when it is
                         // a hidden stack sibling.
-                        self.saveModeToActivePane();
+                        const old_tab_id = tab.id;
+                        const old_pane_id = tab.active_pane_id;
                         tab.setActivePane(pid);
                         tab.tiled_grid.ensureFocusedPaneVisible();
-                        self.restoreModeFromPane();
+                        self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
                     }
                     self.renderToBus() catch {};
                     return;
@@ -3338,6 +3360,8 @@ pub const ScreenThread = struct {
                         _ = self.bus.senders.sendToServer(.kill_session) catch {};
                         return;
                     } else {
+                        const old_tab_id = tab.id;
+                        const old_pane_id = tab.active_pane_id;
                         const is_last_in_tab = tab.tiled_grid.pane_count <= 1;
                         tab.tiled_grid.closePane(pid);
                         if (is_last_in_tab) {
@@ -3351,6 +3375,7 @@ pub const ScreenThread = struct {
                             }
                             self.refreshTiledAfterPaneClose(tab);
                         }
+                        self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
                     }
                 }
                 self.renderToBus() catch {};
@@ -3375,6 +3400,7 @@ pub const ScreenThread = struct {
                         _ = self.bus.senders.sendToServer(.kill_session) catch {};
                         return;
                     }
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
                     tab.closeFocusedPane();
                     if (pane_id) |pid| {
@@ -3382,70 +3408,85 @@ pub const ScreenThread = struct {
                             .pane_id = pid,
                         } }) catch {};
                     }
+                    self.settleModeAfterFocusChange(tab.id, old_pane_id, 0);
                     self.refreshTiledAfterPaneClose(tab);
                 }
                 self.renderToBus() catch {};
             },
-            // Tab navigation deliberately keeps the current input mode (e.g.
-            // TAB) instead of restoring the target pane's saved mode, so h/l
-            // (and the number keys) keep cycling tabs for any tab count and
-            // only Enter/Esc leave the menu. nextTab/previousTab are no-ops
-            // with a single tab, so nothing exits either.
-            .go_to_next_tab => {
+            // Tab navigation from the TAB menu keeps that menu open so h/l and
+            // the tab-number keys keep cycling; from a pane-bound mode
+            // (SCROLL/SEARCH/...) the switch lands in NORMAL.
+            .go_to_next_tab => |p| {
+                const old_tab_id = if (self.tab_manager.activeTab()) |tab| tab.id else null;
+                const old_pane_id = if (self.tab_manager.activeTab()) |tab| tab.active_pane_id else null;
                 self.tab_manager.nextTab();
                 self.resizeActiveTabIfNeeded();
+                self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 self.clear_screen_on_next_render = true;
                 self.renderToBus() catch {};
             },
-            .go_to_previous_tab => {
+            .go_to_previous_tab => |p| {
+                const old_tab_id = if (self.tab_manager.activeTab()) |tab| tab.id else null;
+                const old_pane_id = if (self.tab_manager.activeTab()) |tab| tab.active_pane_id else null;
                 self.tab_manager.previousTab();
                 self.resizeActiveTabIfNeeded();
+                self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 self.clear_screen_on_next_render = true;
                 self.renderToBus() catch {};
             },
             .go_to_tab => |p| {
+                const old_tab_id = if (self.tab_manager.activeTab()) |tab| tab.id else null;
+                const old_pane_id = if (self.tab_manager.activeTab()) |tab| tab.active_pane_id else null;
                 self.tab_manager.switchTab(p.tab_index);
                 self.resizeActiveTabIfNeeded();
+                self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 self.clear_screen_on_next_render = true;
                 self.renderToBus() catch {};
             },
             .go_to_tab_by_id => |p| {
+                const old_tab_id = if (self.tab_manager.activeTab()) |tab| tab.id else null;
+                const old_pane_id = if (self.tab_manager.activeTab()) |tab| tab.active_pane_id else null;
                 self.tab_manager.switchTabById(p.tab_id);
                 self.resizeActiveTabIfNeeded();
+                self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 self.clear_screen_on_next_render = true;
                 self.renderToBus() catch {};
             },
             .go_to_tab_name => |p| {
                 // Owned by the producer (route/server/plugin host).
                 defer if (p.name.len > 0) self.allocator.free(p.name);
+                const old_tab_id = if (self.tab_manager.activeTab()) |tab| tab.id else null;
+                const old_pane_id = if (self.tab_manager.activeTab()) |tab| tab.active_pane_id else null;
                 self.tab_manager.switchTabByName(p.name, p.create) catch {};
                 self.resizeActiveTabIfNeeded();
+                self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 self.clear_screen_on_next_render = true;
                 self.renderToBus() catch {};
             },
-            .toggle_tab => {
-                // Toggle to the previously focused tab. Deliberately do NOT
-                // save/restore the per-pane input mode here: toggling must keep
-                // the current mode (e.g. TAB) so the user stays in the menu they
-                // are navigating in, and it must behave identically for any tab
-                // count. With one tab this is a harmless no-op (no exit).
+            .toggle_tab => |p| {
+                // Toggle to the previously focused tab. TAB mode stays open so
+                // the menu keeps cycling; pane-bound modes return to NORMAL.
+                const old_tab_id = if (self.tab_manager.activeTab()) |tab| tab.id else null;
+                const old_pane_id = if (self.tab_manager.activeTab()) |tab| tab.active_pane_id else null;
                 _ = self.tab_manager.toggleTab();
                 self.resizeActiveTabIfNeeded();
+                self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 self.clear_screen_on_next_render = true;
                 self.renderToBus() catch {};
             },
-            .close_tab => {
+            .close_tab => |p| {
                 if (self.tab_manager.tabs.items.len <= 1) {
                     // Last tab — quit instead of closing
                     _ = self.bus.senders.sendToServer(.kill_session) catch {};
                     return;
                 }
+                const old_tab_id = if (self.tab_manager.activeTab()) |tab| tab.id else null;
+                const old_pane_id = if (self.tab_manager.activeTab()) |tab| tab.active_pane_id else null;
                 // Stop this tab's PTY panes before closeActiveTab() frees them.
                 if (self.tab_manager.activeTab()) |tab| self.closeTabPanes(tab);
                 self.tab_manager.closeActiveTab();
                 self.resizeActiveTabIfNeeded();
-                // Keep the current input mode (e.g. TAB) — only Enter/Esc
-                // return to NORMAL, matching the tab-navigation behaviour.
+                self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 self.clear_screen_on_next_render = true;
                 self.renderToBus() catch {};
             },
@@ -3457,10 +3498,12 @@ pub const ScreenThread = struct {
                     if (p.layout_kdl) |kdl| self.allocator.free(kdl);
                     return;
                 }
-                self.saveModeToActivePane();
+                const old_tab_id = if (self.tab_manager.activeTab()) |tab| tab.id else null;
+                const old_pane_id = if (self.tab_manager.activeTab()) |tab| tab.active_pane_id else null;
                 const tab_name = p.tab_name orelse "";
                 const pane_rows = if (self.rows > CHROME_HEIGHT) self.rows - CHROME_HEIGHT else 1;
                 self.tab_manager.newTabWithPane(self.cols, pane_rows, tab_name) catch {};
+                self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 self.clear_screen_on_next_render = true;
                 if (self.tab_manager.activeTab()) |tab| {
                     if (p.layout_kdl) |kdl| {
@@ -3680,7 +3723,6 @@ pub const ScreenThread = struct {
                         self.allocator.free(per_plugin);
                     };
                 }
-                self.saveModeToActivePane();
                 self.renderToBus() catch {};
             },
             .write => |w| {
@@ -3957,6 +3999,8 @@ pub const ScreenThread = struct {
                 defer if (p.open_path) |path| self.allocator.free(path);
                 if (self.tab_manager.activeTab()) |tab| {
                     if (self.paneLimitReached(tab)) return;
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     if (tab.floating_grid.normalPaneCount() >= MAX_FLOATING_PANES_PER_TAB) {
                         // The hint alone is not actionable when the existing
                         // floating panes are hidden: reveal them too, so the
@@ -4006,7 +4050,6 @@ pub const ScreenThread = struct {
                     const fx = @min(base_fx +| cascade, self.cols -| fcols);
                     const fy = @min(base_fy +| cascade, pane_rows -| frows);
                     // Save old pane's mode before transferring focus.
-                    self.saveModeToActivePane();
                     // Remember the tiled pane to return to when floating panes
                     // are hidden; do not overwrite it with another float.
                     if (tab.active_pane_id) |prev| {
@@ -4040,8 +4083,7 @@ pub const ScreenThread = struct {
                     // the z-order (append already puts it last; this keeps the
                     // "focus = raise" invariant in one place).
                     tab.setActivePane(pane_id);
-                    // Restore mode for the new pane (defaults to normal)
-                    self.restoreModeFromPane();
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                     _ = self.bus.senders.sendToPty(.{ .new_pane = .{
                         .pane_id = pane_id,
                         .tab_id = tab.id,
@@ -4063,11 +4105,14 @@ pub const ScreenThread = struct {
                     // Cycling existing floating panes adds none; only refuse
                     // when this press would create a brand-new floating pane.
                     if (tab.floating_grid.panes.items.len == 0 and self.paneLimitReached(tab)) return;
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     const pane_rows = if (self.rows > CHROME_HEIGHT) self.rows - CHROME_HEIGHT else 1;
                     const pid = self.tab_manager.allocatePaneId();
                     if (tab.cycleFloatingPanes(self.cols, pane_rows, pid)) |npid| {
                         self.spawnFloatingPanePty(tab, npid);
                     }
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
                 }
                 // Prevent the subsequent SwitchToMode "Normal" from hiding
                 // the floating pane we just created (keybinding: w→{ToggleFloatingPanes; SwitchToMode "Normal"}).
@@ -4142,32 +4187,44 @@ pub const ScreenThread = struct {
                     }
                 }
             },
-            .focus_next_pane => {
+            .focus_next_pane => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
                     // Alt+P cycles normal (tiled) panes. Hide any floating
                     // panes first so focus visibly returns to the tiled area.
                     if (tab.areFloatingPanesVisible()) tab.hideFloatingPanes();
                     tab.focusNext();
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 }
                 self.renderToBus() catch {};
             },
-            .focus_previous_pane => {
+            .focus_previous_pane => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
                     tab.focusPrevious();
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 }
                 self.renderToBus() catch {};
             },
-            .focus_next_in_stack => {
+            .focus_next_in_stack => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     _ = tab.focusNextInStack();
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 }
                 self.renderToBus() catch {};
             },
-            .focus_previous_in_stack => {
+            .focus_previous_in_stack => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     _ = tab.focusPreviousInStack();
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                 }
                 self.renderToBus() catch {};
             },
@@ -4337,6 +4394,7 @@ pub const ScreenThread = struct {
             // Close a specific terminal pane by ID
             .close_terminal_pane => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
+                    const old_pane_id = tab.active_pane_id;
                     if (tab.active_pane_id == p.pane_id) {
                         tab.closeFocusedPane();
                     } else {
@@ -4345,6 +4403,7 @@ pub const ScreenThread = struct {
                     _ = self.bus.senders.sendToPty(.{ .close_pane = .{
                         .pane_id = p.pane_id,
                     } }) catch {};
+                    self.settleModeAfterFocusChange(tab.id, old_pane_id, p.client_id);
                     self.refreshTiledAfterPaneClose(tab);
                     self.renderToBus() catch {};
                 }
@@ -4366,9 +4425,10 @@ pub const ScreenThread = struct {
             .focus_pane_with_id => |p| {
                 var changed = false;
                 if (self.tab_manager.activeTab()) |tab| {
-                    self.saveModeToActivePane();
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.setActivePane(p.pane_id);
-                    self.restoreModeFromPane();
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, p.client_id);
                     changed = true;
                 }
                 // Repaint so the hardware cursor moves to the newly focused
@@ -4833,10 +4893,11 @@ pub const ScreenThread = struct {
                             };
                             if (tb.tabIndexAtCol(scr_x, self.cols)) |clicked_idx| {
                                 if (clicked_idx != self.tab_manager.active_tab_idx) {
-                                    self.saveModeToActivePane();
+                                    const old_tab_id = if (self.tab_manager.activeTab()) |t| t.id else null;
+                                    const old_pane_id = if (self.tab_manager.activeTab()) |t| t.active_pane_id else null;
                                     self.tab_manager.switchTab(clicked_idx);
                                     self.resizeActiveTabIfNeeded();
-                                    self.restoreModeFromPane();
+                                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, m.client_id);
                                     self.clear_screen_on_next_render = true;
                                     self.renderToBus() catch {};
                                 }
@@ -4844,21 +4905,25 @@ pub const ScreenThread = struct {
                         } else if (m.wheel_up) {
                             const next = @min(self.tab_manager.active_tab_idx + 1, self.tab_manager.tabs.items.len -| 1);
                             if (next != self.tab_manager.active_tab_idx) {
-                                self.saveModeToActivePane();
+                                const old_tab_id = if (self.tab_manager.activeTab()) |t| t.id else null;
+                                const old_pane_id = if (self.tab_manager.activeTab()) |t| t.active_pane_id else null;
                                 self.tab_manager.switchTab(next);
                                 self.resizeActiveTabIfNeeded();
-                                self.restoreModeFromPane();
+                                self.settleModeAfterFocusChange(old_tab_id, old_pane_id, m.client_id);
                                 self.clear_screen_on_next_render = true;
                                 self.renderToBus() catch {};
                             }
                         } else if (m.wheel_down) {
                             const prev = self.tab_manager.active_tab_idx -| 1;
-                            self.saveModeToActivePane();
-                            self.tab_manager.switchTab(prev);
-                            self.resizeActiveTabIfNeeded();
-                            self.restoreModeFromPane();
-                            self.clear_screen_on_next_render = true;
-                            self.renderToBus() catch {};
+                            if (prev != self.tab_manager.active_tab_idx) {
+                                const old_tab_id = if (self.tab_manager.activeTab()) |t| t.id else null;
+                                const old_pane_id = if (self.tab_manager.activeTab()) |t| t.active_pane_id else null;
+                                self.tab_manager.switchTab(prev);
+                                self.resizeActiveTabIfNeeded();
+                                self.settleModeAfterFocusChange(old_tab_id, old_pane_id, m.client_id);
+                                self.clear_screen_on_next_render = true;
+                                self.renderToBus() catch {};
+                            }
                         }
                         return;
                     }
@@ -4962,7 +5027,10 @@ pub const ScreenThread = struct {
                                 // from the frame currently on screen (rebuilt on
                                 // every render).
                                 if (self.stack_tabs.hit(visible_id, scr_x)) |span| {
+                                    const old_tab_id = tab.id;
+                                    const old_pane_id = tab.active_pane_id;
                                     if (tab.focusStackIndex(visible_id, span.index)) {
+                                        self.settleModeAfterFocusChange(old_tab_id, old_pane_id, m.client_id);
                                         self.stack_title_click_active = true;
                                         self.renderToBus() catch {};
                                     }
@@ -4970,7 +5038,12 @@ pub const ScreenThread = struct {
                                 }
                                 // Off the tabs (filler dashes, `…`): clicking
                                 // the bar still cycles through the stack.
-                                if (m.left) _ = tab.cycleStackById(visible_id, true);
+                                {
+                                    const old_tab_id = tab.id;
+                                    const old_pane_id = tab.active_pane_id;
+                                    if (m.left) _ = tab.cycleStackById(visible_id, true);
+                                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, m.client_id);
+                                }
                                 self.stack_title_click_active = true;
                                 self.renderToBus() catch {};
                                 return;
@@ -5041,14 +5114,20 @@ pub const ScreenThread = struct {
                                         // keyboard input keeps going to the previous
                                         // pane after they are clicked.
                                         if (focus_pane) {
+                                            const old_tab_id = tab.id;
+                                            const old_pane_id = tab.active_pane_id;
                                             tab.setActivePane(pressed_pane_id);
+                                            self.settleModeAfterFocusChange(old_tab_id, old_pane_id, m.client_id);
                                             self.renderToBus() catch {};
                                         }
                                         return;
                                     }
                                     if (!(m.wheel_up or m.wheel_down)) {
                                         if (focus_pane) {
+                                            const old_tab_id = tab.id;
+                                            const old_pane_id = tab.active_pane_id;
                                             tab.setActivePane(pressed_pane_id);
+                                            self.settleModeAfterFocusChange(old_tab_id, old_pane_id, m.client_id);
                                             self.renderToBus() catch {};
                                         }
                                         return;
@@ -5094,11 +5173,14 @@ pub const ScreenThread = struct {
                                 // Text selection handling
                                 if (std.mem.eql(u8, m.event_kind, "press") and m.left) {
                                     // Frame-border clicks are intercepted above.
-                                    // Focus the pane under mouse. Like zeg, this
-                                    // does not change the input mode, so clicking a
-                                    // pane while in Pane/Resize mode keeps the mode.
+                                    // Focus the pane under mouse. Navigation menus
+                                    // (Pane/Resize/...) stay open; pane-bound modes
+                                    // (Scroll/Search/Copy) end in NORMAL.
                                     const pressed_pane_id = tp.id;
+                                    const old_tab_id = tab.id;
+                                    const old_pane_id = tab.active_pane_id;
                                     tab.setActivePane(pressed_pane_id);
+                                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, m.client_id);
                                     // Focus may raise a floating pane, which moves the
                                     // FloatingPane struct in the grid array. Re-fetch
                                     // the pointer before touching the grid/selection
@@ -5443,6 +5525,8 @@ pub const ScreenThread = struct {
                     .plugin => |id| id,
                 };
                 if (self.tab_manager.getTabByPaneId(pid)) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
                     tab.tiled_grid.closePane(pid);
                     if (tab.active_pane_id == pid) {
@@ -5451,6 +5535,7 @@ pub const ScreenThread = struct {
                     _ = self.bus.senders.sendToPty(.{ .close_pane = .{
                         .pane_id = pid,
                     } }) catch {};
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
                     self.refreshTiledAfterPaneClose(tab);
                     self.renderToBus() catch {};
                 }
@@ -5502,6 +5587,8 @@ pub const ScreenThread = struct {
                 if (self.tab_manager.tabCount() > 1) self.tab_manager.moveTab(.right);
             },
             .close_tab_with_id => |p| {
+                const old_tab_id = if (self.tab_manager.activeTab()) |tab| tab.id else null;
+                const old_pane_id = if (self.tab_manager.activeTab()) |tab| tab.active_pane_id else null;
                 self.tab_manager.switchTabById(p.tab_id);
                 // switchTabById only switches if the id was found.
                 // If the active tab's id matches and it is not the last tab,
@@ -5513,6 +5600,7 @@ pub const ScreenThread = struct {
                     self.tab_manager.closeActiveTab();
                     self.resizeActiveTabIfNeeded();
                 }
+                self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
             },
             .rename_tab_with_id => |p| {
                 defer if (p.name.len > 0) self.allocator.free(p.name);
@@ -5664,7 +5752,6 @@ pub const ScreenThread = struct {
                     };
                 }
                 self.allocator.free(mode_str);
-                self.saveModeToActivePane();
             },
             .change_mode_for_all_clients => |p| {
                 const new_mode: utils.data.InputMode = @fromBackingInt(@intCast(p.mode));
@@ -5682,7 +5769,6 @@ pub const ScreenThread = struct {
                     };
                 }
                 self.allocator.free(mode_str);
-                self.saveModeToActivePane();
             },
 
             // Client lifecycle
@@ -7253,12 +7339,15 @@ pub const ScreenThread = struct {
                     .plugin => |id| id,
                 };
                 if (self.tab_manager.getTabByPaneId(pid)) |tab| {
+                    const old_tab_id = tab.id;
+                    const old_pane_id = tab.active_pane_id;
                     tab.exitFullscreen();
                     tab.tiled_grid.closePane(pid);
                     if (tab.active_pane_id == pid) {
                         tab.active_pane_id = tab.tiled_grid.focused_pane_id;
                     }
                     _ = self.bus.senders.sendToPty(.{ .close_pane = .{ .pane_id = pid } }) catch {};
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
                     self.refreshTiledAfterPaneClose(tab);
                     self.renderToBus() catch {};
                 }
@@ -7301,6 +7390,8 @@ pub const ScreenThread = struct {
                 // Switch to the pane's tab and focus it (tiled or floating).
                 if (self.tab_manager.getTabByPaneId(pid)) |target| {
                     const tid = target.id;
+                    const old_tab_id = if (self.tab_manager.activeTab()) |t| t.id else null;
+                    const old_pane_id = if (self.tab_manager.activeTab()) |t| t.active_pane_id else null;
                     self.tab_manager.switchTabById(tid);
                     if (self.tab_manager.getTabById(tid)) |t| {
                         if (t.tiled_grid.containsPane(pid)) {
@@ -7310,6 +7401,7 @@ pub const ScreenThread = struct {
                             t.setActivePane(pid);
                         }
                     }
+                    self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
                     self.clear_screen_on_next_render = true;
                     self.renderToBus() catch {};
                 }
@@ -7399,7 +7491,6 @@ pub const ScreenThread = struct {
             self.allocator.destroy(pp);
         };
         if (self.tab_manager.activeTab()) |tab| {
-            self.saveModeToActivePane();
             tab.newPaneFromUnion(Pane{ .plugin = pp }, null) catch {};
         }
     }
@@ -8159,8 +8250,7 @@ pub const ScreenThread = struct {
     /// the pane instead of scrolling:
     ///   * `shared_mode` — the atomic the route thread reads per message,
     ///   * `change_mode` → clients — bottom bar and local client mode,
-    ///   * plugins — `mode:<name>` so plugin bars re-render their menu,
-    ///   * `pane_saved_modes` — focus switches restore the pane's mode.
+    ///   * plugins — `mode:<name>` so plugin bars re-render their menu.
     fn setModeFromScreen(self: *ScreenThread, new_mode: utils.data.InputMode, client_id: ClientId) void {
         if (self.mode == new_mode) return;
         self.mode = new_mode;
@@ -8172,7 +8262,86 @@ pub const ScreenThread = struct {
             .mode = @intCast(@backingInt(new_mode)),
         } }) catch {};
         self.notifyPluginsOfMode();
-        self.saveModeToActivePane();
+    }
+
+    /// Modes that drive focus/tab navigation themselves. They stay open across
+    /// focus changes so repeated h/j/k/l (or h/l in TAB) keeps working.
+    fn modeOwnsFocusNavigation(mode: utils.data.InputMode) bool {
+        return switch (mode) {
+            .pane, .resize, .move, .tab, .tmux => true,
+            else => false,
+        };
+    }
+
+    /// Modes that belong to the pane that currently has focus (browsing,
+    /// search, copy, inline text prompts). They must never leak into the next
+    /// pane: switching from a SCROLL pane to a normal pane has to restore
+    /// NORMAL input so ordinary keys are not swallowed as search/scroll
+    /// commands.
+    fn modeIsPaneBound(mode: utils.data.InputMode) bool {
+        return switch (mode) {
+            .scroll, .search, .enter_search, .copy, .rename_tab, .rename_pane, .session_title => true,
+            else => false,
+        };
+    }
+
+    fn restoreSavedPaneTitle(self: *ScreenThread, pane: ?*TerminalPane) void {
+        if (self.saved_pane_title) |t| {
+            if (pane) |p| {
+                p.setTitle(t);
+                p.search_state.active = false;
+                p.search_state.results.clearRetainingCapacity();
+            }
+            self.allocator.free(t);
+            self.saved_pane_title = null;
+        }
+    }
+
+    /// Drop the state tied to the pane losing focus (search title/highlights,
+    /// copy cursor/selection, inline rename buffers).
+    fn clearPaneBoundModeState(self: *ScreenThread, old_pane_id: ?u32) void {
+        switch (self.mode) {
+            .search, .enter_search => {
+                const old_pane = if (old_pane_id) |pid| findTerminalPane(self, pid) else null;
+                self.restoreSavedPaneTitle(old_pane);
+                self.search_buffer.clearRetainingCapacity();
+            },
+            .copy => {
+                if (old_pane_id) |pid| {
+                    if (findTerminalPane(self, pid)) |pane| {
+                        pane.copyCursorClear();
+                        pane.selection = null;
+                    }
+                }
+            },
+            .rename_tab, .rename_pane, .session_title => {
+                self.rename_input.clearRetainingCapacity();
+                self.export_pending = false;
+            },
+            else => {},
+        }
+    }
+
+    /// Converge the input mode after focus moved from
+    /// (`old_tab_id`, `old_pane_id`) to the current active pane/tab.
+    ///
+    /// Focus/tab navigation menus stay open. Pane-bound modes (SCROLL/SEARCH/
+    /// COPY/rename) are cleaned up and return to top-level NORMAL instead of
+    /// following focus into an ordinary pane.
+    fn settleModeAfterFocusChange(
+        self: *ScreenThread,
+        old_tab_id: ?usize,
+        old_pane_id: ?u32,
+        client_id: ClientId,
+    ) void {
+        const active = self.tab_manager.activeTab();
+        const new_tab_id: ?usize = if (active) |tab| tab.id else null;
+        const new_pane_id: ?u32 = if (active) |tab| tab.active_pane_id else null;
+        if (old_tab_id == new_tab_id and old_pane_id == new_pane_id) return;
+        if (modeOwnsFocusNavigation(self.mode)) return;
+        if (!modeIsPaneBound(self.mode)) return;
+        self.clearPaneBoundModeState(old_pane_id);
+        self.setModeFromScreen(.normal, client_id);
     }
 
     /// The mouse wheel scrolled a pane: enter SCROLL mode so the bottom bar
@@ -8194,48 +8363,6 @@ pub const ScreenThread = struct {
         if (!wheel_up or self.mode != .normal) return false;
         self.setModeFromScreen(.scroll, client_id);
         return true;
-    }
-
-    /// Save the current mode to the active pane's saved_modes entry.
-    fn saveModeToActivePane(self: *ScreenThread) void {
-        if (self.tab_manager.activeTab()) |tab| {
-            if (tab.getActivePane()) |pane| {
-                self.pane_saved_modes.put(pane.id, self.mode) catch {};
-            }
-        }
-    }
-
-    /// Restore mode from the active pane's saved_modes entry, if different.
-    fn restoreModeFromPane(self: *ScreenThread) void {
-        const new_mode = if (self.tab_manager.activeTab()) |tab| blk: {
-            if (tab.getActivePane()) |pane| {
-                break :blk self.pane_saved_modes.get(pane.id) orelse .normal;
-            }
-            break :blk self.mode;
-        } else self.mode;
-        if (self.mode == new_mode) return;
-
-        self.mode = new_mode;
-
-        // Sync mode back to shared state for route thread's keybind lookup
-        if (self.bus.senders.shared_mode) |sm| {
-            sm.store(@intCast(@backingInt(new_mode)), .monotonic);
-        }
-
-        // Notify all plugins
-        const mode_str = std.fmt.allocPrint(self.allocator, "mode:{s}", .{@tagName(self.mode)}) catch return;
-        var plugin_iter = self.plugin_pane_map.keyIterator();
-        while (plugin_iter.next()) |plugin_id| {
-            const per_plugin = self.allocator.dupe(u8, mode_str) catch continue;
-            _ = self.bus.senders.sendToPlugin(.{ .update = .{
-                .plugin_id = plugin_id.*,
-                .bytes = per_plugin,
-                .should_free = true,
-            } }) catch {
-                self.allocator.free(per_plugin);
-            };
-        }
-        self.allocator.free(mode_str);
     }
 
     /// If the active tab's dimensions don't match the current terminal
@@ -8403,7 +8530,6 @@ pub const ScreenThread = struct {
             };
         }
         self.allocator.free(mode_str);
-        self.saveModeToActivePane();
     }
 
     /// Append a single floating-pane content row to `buf`.
@@ -8852,8 +8978,9 @@ pub const ScreenThread = struct {
         const fx = (self.cols -| fcols) / 2;
         const fy = (pane_rows -| frows) / 2;
         const pane_id = self.tab_manager.allocatePaneId();
+        const old_tab_id = tab.id;
+        const old_pane_id = tab.active_pane_id;
 
-        self.saveModeToActivePane();
         if (tab.active_pane_id) |prev| {
             if (tab.tiled_grid.containsPane(prev)) tab.previous_active_pane_id = prev;
         }
@@ -8882,7 +9009,7 @@ pub const ScreenThread = struct {
             return;
         }
         tab.setActivePane(pane_id);
-        self.restoreModeFromPane();
+        self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
         self.bus.senders.sendToPty(.{ .new_pane = .{
             .pane_id = pane_id,
             .tab_id = tab.id,
@@ -8933,12 +9060,15 @@ pub const ScreenThread = struct {
     fn focusPaneById(self: *ScreenThread, pane_id: u32) void {
         const target = self.tab_manager.getTabByPaneId(pane_id) orelse return;
         const tab_id = target.id;
+        const old_tab_id = if (self.tab_manager.activeTab()) |t| t.id else null;
+        const old_pane_id = if (self.tab_manager.activeTab()) |t| t.active_pane_id else null;
         self.tab_manager.switchTabById(tab_id);
         if (self.tab_manager.getTabById(tab_id)) |tab| {
             if (tab.tiled_grid.containsPane(pane_id) or tab.floating_grid.getIndexByPaneId(pane_id) != null) {
                 tab.setActivePane(pane_id);
             }
         }
+        self.settleModeAfterFocusChange(old_tab_id, old_pane_id, 0);
         self.clear_screen_on_next_render = true;
         self.renderToBus() catch {};
     }
@@ -11603,6 +11733,80 @@ test "zeg server screen Alt+a 平铺后焦点回到普通窗格会隐藏浮动�
     try st.handle(.{ .move_focus_left = .{ .client_id = 1 } });
     try std.testing.expect(!tab.floating_tiled);
     try std.testing.expect(!tab.areFloatingPanesVisible());
+}
+
+test "zeg server screen 切换焦点时滚动与搜索模式回到普通模式" {
+    const tbus = @import("thread_bus.zig");
+    const ServerInstruction = tbus.ServerInstruction;
+    var screen_ch = tbus.Channel(ScreenInstruction).init(std.testing.allocator);
+    defer screen_ch.deinit();
+    var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
+    defer server_ch.deinit();
+    var shared = std.atomic.Value(u8).init(@backingInt(utils.data.InputMode.normal));
+    const senders = tbus.ThreadSenders{
+        .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
+        .shared_mode = &shared,
+    };
+    var st = ScreenThread.init(std.testing.allocator, Bus(ScreenInstruction).init(&screen_ch, senders), "focus-mode");
+    defer st.deinit();
+    st.cols = 80;
+    st.rows = 24;
+    try st.tab_manager.newTabWithPane(80, 24 - CHROME_HEIGHT, "");
+    const tab = st.tab_manager.activeTab().?;
+    const left_id = tab.active_pane_id.?;
+    const right_id = st.tab_manager.allocatePaneId();
+    const right = try std.testing.allocator.create(TerminalPane);
+    right.* = try TerminalPane.init(std.testing.allocator, right_id, 40, 24 - CHROME_HEIGHT);
+    try tab.newPane(right, .right);
+    tab.resize(80, 24 - CHROME_HEIGHT);
+    tab.tiled_grid.focused_pane_id = left_id;
+    tab.active_pane_id = left_id;
+
+    // PANE mode is a navigation menu: moving focus keeps it open.
+    st.mode = .pane;
+    shared.store(@backingInt(utils.data.InputMode.pane), .monotonic);
+    try st.handle(.{ .move_focus_right = .{ .client_id = 1 } });
+    try std.testing.expectEqual(@as(?u32, right_id), tab.active_pane_id);
+    try std.testing.expectEqual(utils.data.InputMode.pane, st.mode);
+    try std.testing.expectEqual(@backingInt(utils.data.InputMode.pane), shared.load(.monotonic));
+
+    // SCROLL is bound to the pane losing focus: the ordinary neighbour must
+    // receive NORMAL keys instead of having s/d/u swallowed as scroll/search.
+    try st.handle(.{ .move_focus_left = .{ .client_id = 1 } });
+    st.mode = .scroll;
+    shared.store(@backingInt(utils.data.InputMode.scroll), .monotonic);
+    try st.handle(.{ .move_focus_right = .{ .client_id = 1 } });
+    try std.testing.expectEqual(@as(?u32, right_id), tab.active_pane_id);
+    try std.testing.expectEqual(utils.data.InputMode.normal, st.mode);
+    try std.testing.expectEqual(@backingInt(utils.data.InputMode.normal), shared.load(.monotonic));
+
+    // SEARCH leaves its title/highlights/dirty buffer on the old pane only.
+    try st.handle(.{ .move_focus_left = .{ .client_id = 1 } });
+    const left_pane = tab.getPane(left_id).?;
+    const original_title = try std.testing.allocator.dupe(u8, left_pane.title);
+    defer std.testing.allocator.free(original_title);
+    st.saved_pane_title = try std.testing.allocator.dupe(u8, left_pane.title);
+    left_pane.search_state.active = true;
+    left_pane.setTitle("search title");
+    st.mode = .search;
+    shared.store(@backingInt(utils.data.InputMode.search), .monotonic);
+    try st.handle(.{ .move_focus_right = .{ .client_id = 1 } });
+    try std.testing.expectEqual(@as(?u32, right_id), tab.active_pane_id);
+    try std.testing.expectEqual(utils.data.InputMode.normal, st.mode);
+    try std.testing.expect(st.saved_pane_title == null);
+    try std.testing.expect(!left_pane.search_state.active);
+    try std.testing.expectEqualStrings(original_title, left_pane.title);
+
+    // Switching tabs from SCROLL also lands in NORMAL.
+    try st.tab_manager.newTabWithPane(80, 24 - CHROME_HEIGHT, "second");
+    st.mode = .scroll;
+    shared.store(@backingInt(utils.data.InputMode.scroll), .monotonic);
+    try st.handle(.{ .go_to_previous_tab = .{ .client_id = 1 } });
+    try std.testing.expectEqual(utils.data.InputMode.normal, st.mode);
+    try std.testing.expectEqual(@backingInt(utils.data.InputMode.normal), shared.load(.monotonic));
+
+    server_ch.close();
+    while (server_ch.receive()) |msg| tbus.freeServerInstruction(std.testing.allocator, msg);
 }
 
 test "zeg server screen 小窗口中新浮动窗格每次偏移 1 格" {

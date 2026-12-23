@@ -29,6 +29,14 @@ to see the complete annotated default config on stdout.
 > `SESSION`, `YANK`, `THEME`, etc.), an unbound key is ignored and the menu
 > **title flashes twice within 800ms** to show that the key was not accepted;
 > the menu stays open.
+>
+> Switching focus or tab (mouse click, `Alt+hjkl` / `Alt+p`, `Alt+t`, tab bar)
+> keeps a **navigation menu** (`PANE`, `RESIZE`, `MOVE`, `TAB`, `TMUX`) open so
+> repeated navigation keys keep working. Modes bound to the pane losing focus
+> (`SCROLL`, `SEARCH`, `ENTER_SEARCH`, `COPY`, inline rename prompts) are closed
+> and the newly focused pane resumes in **NORMAL** mode — so switching away from
+> a scrolled pane does not leave `s`/`d`/`u`/`v` hijacked as search/scroll
+> commands in an ordinary pane. Each pane keeps its own scroll offset.
 
 ## Common examples
 

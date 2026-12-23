@@ -1840,13 +1840,26 @@ pub const ScreenThread = struct {
     /// erasing.
     last_frame_cols: usize = 0,
     last_frame_rows: usize = 0,
-    /// Whether the host terminal's cursor was shown (and blink enabled) by the
-    /// previous frame. Re-emitting `CSI ?25h`/`?12h` on every render resets the
-    /// terminal's blink phase, which reads as a flickering/jumping cursor on
-    /// frequent repaints (mouse hover, wheel scroll). Only re-emit when the
-    /// cursor was previously hidden; always reposition with CUP.
+    /// Whether the host terminal's cursor was shown by the previous frame.
+    /// Kept for state introspection; frames hide the cursor at their start and
+    /// re-show it only when the focused pane's cursor is actually visible.
     cursor_shown: bool = false,
+    /// Whether cursor blinking (`CSI ?12h`) has been configured once for this
+    /// session. Toggling visibility per frame must not re-send `?12h`, or the
+    /// terminal resets the blink phase on every frame.
+    cursor_blink_enabled: bool = false,
 
+    /// Per-row cache for pane content rows (key = pane id + display row,
+    /// value = the exact bytes emitted for that row, including its CUP/style
+    /// sequence). Unchanged rows are skipped so streaming in one pane no
+    /// longer repaints the other panes, and scrolling only sends the rows whose
+    /// content actually changed. Cleared whenever geometry, client count, tab
+    /// layout, fullscreen or floating-pane visibility changes; also cleared on
+    /// every client resize so a dropped frame cannot leave a stale row on one
+    /// client.
+    pane_row_cache: std.AutoHashMap(u64, []u8) = undefined,
+    pane_row_cache_fingerprint: u64 = 0,
+    pane_row_cache_valid: bool = false,
     /// Cached chrome rows, so an unchanged tab/status bar is not rewritten.
     const ChromeCache = struct {
         tab_bar: std.ArrayList(u8) = .empty,
@@ -2067,6 +2080,7 @@ pub const ScreenThread = struct {
             .rename_input = .empty,
             .search_buffer = .empty,
             .clipboard_buffer = .empty,
+            .pane_row_cache = std.AutoHashMap(u64, []u8).init(allocator),
             .render_output = Output.init(allocator),
             .pending_layout_override = null,
             .pane_saved_modes = std.AutoHashMap(u32, utils.data.InputMode).init(allocator),
@@ -2135,6 +2149,8 @@ pub const ScreenThread = struct {
         self.rename_input.deinit(self.allocator);
         self.search_buffer.deinit(self.allocator);
         self.clipboard_buffer.deinit(self.allocator);
+        self.clearPaneRowCacheEntries();
+        self.pane_row_cache.deinit();
         self.chrome_cache.deinit(self.allocator);
         self.render_output.deinit();
         if (self.default_cwd) |c| self.allocator.free(c);
@@ -2749,6 +2765,11 @@ pub const ScreenThread = struct {
             },
             .resize => |p| {
                 utils.logging.log(.debug, "screen", "resize client={d} cols={d} rows={d}", .{ p.client_id, p.cols, p.rows });
+                // A client may have dropped frames while its debounced resize
+                // was pending (or re-asserted its size after dropping an
+                // oversized frame). With row diffing, the server cannot assume
+                // the client received the previous rows: repaint everything.
+                self.invalidateFrameCaches();
                 // Record this client's size, then fit the shared screen to the
                 // smallest attached terminal so every client shows the whole
                 // frame (extra space on larger terminals stays blank).
@@ -5507,6 +5528,8 @@ pub const ScreenThread = struct {
             .terminal_resize => |p| {
                 // Client-supplied (a web client can send any JSON): a 0x0 or
                 // absurd size would make every `cols - 1` in the grid wrap.
+                // Force a full repaint for the same reason as `.resize`.
+                self.invalidateFrameCaches();
                 self.cols = clampTerminalDim(p.cols, MAX_TERMINAL_COLS);
                 self.rows = clampTerminalDim(p.rows, MAX_TERMINAL_ROWS);
                 const pane_rows = if (self.rows > CHROME_HEIGHT) self.rows - CHROME_HEIGHT else 1;
@@ -5666,6 +5689,10 @@ pub const ScreenThread = struct {
             .add_client => |p| {
                 const cid = self.getOrCreateClient(p.client_id);
                 if (self.clients.getPtr(cid)) |state| state.is_web = p.is_web_client;
+                // A newly attached terminal starts with cursor blinking
+                // disabled (client CLEAR_TERM_ATTRS sends ?12l), so configure
+                // it again on this client's first frame.
+                self.cursor_blink_enabled = false;
             },
             .remove_client => |p| {
                 _ = self.clients.remove(p.client_id);
@@ -8208,6 +8235,7 @@ pub const ScreenThread = struct {
     /// may resize, they just cannot type).
     fn registerWatcher(self: *ScreenThread, client_id: ClientId, cols: usize, rows: usize) void {
         self.watcher_clients.put(client_id, {}) catch {};
+        self.cursor_blink_enabled = false;
         if (self.needs_pty_spawn and cols > 0 and rows > 0) {
             self.applyScreenSize(cols, rows);
             self.spawnDeferredPty();
@@ -8977,6 +9005,156 @@ pub const ScreenThread = struct {
         if (tab.endFloatingTile()) self.sendPtyResizeToFloatingPanes(tab);
     }
 
+    /// Free all cached pane-row byte slices while keeping the map capacity.
+    fn clearPaneRowCacheEntries(self: *ScreenThread) void {
+        var it = self.pane_row_cache.valueIterator();
+        while (it.next()) |v| self.allocator.free(v.*);
+        self.pane_row_cache.clearRetainingCapacity();
+    }
+
+    /// Drop both pane-row and chrome caches so the next frame is a full
+    /// repaint. Called when a client reports a size (including a same-size
+    /// re-assert after dropped frames): the server cannot know which earlier
+    /// frames a slow/resizing client dropped, so every row must be re-sent.
+    fn invalidateFrameCaches(self: *ScreenThread) void {
+        self.clearPaneRowCacheEntries();
+        self.pane_row_cache_valid = false;
+        self.pane_row_cache_fingerprint = 0;
+        self.chrome_cache.valid = false;
+    }
+
+    fn rowCacheKey(pane_id: u32, display_row: usize) u64 {
+        return (@as(u64, pane_id) << 32) | @as(u64, @intCast(display_row & 0xffff_ffff));
+    }
+
+    /// Compare the just-rendered row bytes at `output.buffer.items[start..]`
+    /// with the cached copy and either drop the new bytes (identical) or
+    /// replace the cache entry with them.
+    fn finishCachedRow(self: *ScreenThread, output: *Output, start: usize, key: u64) !void {
+        const rendered = output.buffer.items[start..];
+        if (self.pane_row_cache.getPtr(key)) |slot| {
+            if (std.mem.eql(u8, slot.*, rendered)) {
+                output.buffer.shrinkRetainingCapacity(start);
+                return;
+            }
+            const copy = try self.allocator.dupe(u8, rendered);
+            self.allocator.free(slot.*);
+            slot.* = copy;
+            return;
+        }
+        const copy = try self.allocator.dupe(u8, rendered);
+        errdefer self.allocator.free(copy);
+        try self.pane_row_cache.put(key, copy);
+    }
+
+    fn writeCachedRow(
+        self: *ScreenThread,
+        output: *Output,
+        key: u64,
+        chars: ?[]const TerminalCharacter,
+        row: usize,
+        col_start: usize,
+        row_cols: usize,
+    ) !void {
+        const start = output.buffer.items.len;
+        if (chars) |c| {
+            try output.writeRow(c, row, col_start, row_cols);
+        } else {
+            try output.writeBlankRow(row, col_start, row_cols);
+        }
+        try self.finishCachedRow(output, start, key);
+    }
+
+    /// Show the host cursor (and configure blinking once). Frames hide the
+    /// cursor first so row serialization cannot drag a visible cursor around a
+    /// slow terminal; every frame therefore has to re-show it explicitly.
+    fn writeShowCursor(self: *ScreenThread, output: *Output) !void {
+        if (!self.cursor_blink_enabled) {
+            try output.write("\x1b[?25h\x1b[?12h");
+            self.cursor_blink_enabled = true;
+        } else {
+            try output.write("\x1b[?25h");
+        }
+        self.cursor_shown = true;
+    }
+
+    /// Number of clients that receive the shared render, including read-only
+    /// watchers (they are absent from `clients`, which only tracks sized
+    /// clients, but still have a terminal screen that must be painted when
+    /// they attach).
+    fn renderClientCount(self: *ScreenThread) usize {
+        return self.clients.count() + self.watcher_clients.count();
+    }
+
+    fn hashFrameInt(h: *std.hash.Wyhash, value: usize) void {
+        var v = value;
+        h.update(std.mem.asBytes(&v));
+    }
+
+    fn hashFrameBool(h: *std.hash.Wyhash, value: bool) void {
+        h.update(&[_]u8{@intFromBool(value)});
+    }
+
+    fn hashFrameOptId(h: *std.hash.Wyhash, value: ?u32) void {
+        if (value) |id| {
+            hashFrameBool(h, true);
+            var v: u32 = id;
+            h.update(std.mem.asBytes(&v));
+        } else {
+            hashFrameBool(h, false);
+        }
+    }
+
+    /// Cheap fingerprint of everything that changes where a pane row lives or
+    /// what may be painted over it. Content changes are detected by comparing
+    /// the serialized row bytes; this fingerprint only drives full invalidation
+    /// for layout/geometry/overlay changes that could leave stale pixels.
+    fn paneRowLayoutFingerprint(
+        self: *ScreenThread,
+        tab: *Tab,
+        rects: []const TiledPaneGrid.PaneRect,
+    ) u64 {
+        var h = std.hash.Wyhash.init(0);
+        hashFrameInt(&h, self.cols);
+        hashFrameInt(&h, self.rows);
+        hashFrameInt(&h, self.renderClientCount());
+        hashFrameInt(&h, self.tab_manager.active_tab_idx);
+        hashFrameInt(&h, tab.id);
+        hashFrameOptId(&h, tab.tiled_grid.fullscreen_pane_id);
+        hashFrameOptId(&h, tab.active_pane_id);
+        hashFrameBool(&h, tab.tiled_grid.framesVisible());
+        hashFrameBool(&h, tab.floating_tiled);
+        hashFrameBool(&h, tab.floating_tile_armed);
+        hashFrameInt(&h, tab.tiled_grid.pane_count);
+        hashFrameInt(&h, rects.len);
+        for (rects) |rect| {
+            hashFrameInt(&h, rect.pane.id());
+            hashFrameInt(&h, rect.x);
+            hashFrameInt(&h, rect.y);
+            hashFrameInt(&h, rect.cols);
+            hashFrameInt(&h, rect.rows);
+            hashFrameBool(&h, rect.borderless);
+            hashFrameBool(&h, tab.tiled_grid.isVisiblePane(rect.pane.id()));
+            hashFrameBool(&h, switch (rect.pane) {
+                .terminal => true,
+                .plugin => false,
+            });
+        }
+        hashFrameInt(&h, tab.floating_grid.panes.items.len);
+        for (tab.floating_grid.panes.items) |fp| {
+            hashFrameInt(&h, fp.pane.id);
+            hashFrameInt(&h, fp.x);
+            hashFrameInt(&h, fp.y);
+            hashFrameInt(&h, fp.cols);
+            hashFrameInt(&h, fp.rows);
+            hashFrameBool(&h, fp.visible);
+            hashFrameBool(&h, fp.pinned);
+            hashFrameBool(&h, fp.fullscreen);
+            hashFrameBool(&h, fp.is_help);
+        }
+        return h.final();
+    }
+
     /// Render the current state and send to server.
     fn renderToBus(self: *ScreenThread) !void {
         self.batch_pending_render = false;
@@ -9054,6 +9232,10 @@ pub const ScreenThread = struct {
 
         var output = &self.render_output;
         output.reset();
+        // Captured before the clear branch consumes the flag: a full-screen
+        // clear wipes every row on the host terminal, so the row cache must
+        // repaint everything from scratch.
+        const frame_was_cleared = self.clear_screen_on_next_render;
 
         // Whether the two chrome rows must be rewritten this frame. A row whose
         // bytes did not change is skipped (see `chrome_cache`): the tab bar and
@@ -9063,7 +9245,15 @@ pub const ScreenThread = struct {
         var chrome_dirty = !self.chrome_cache.valid or
             self.chrome_cache.cols != cols or
             self.chrome_cache.rows != rows or
-            self.chrome_cache.clients != self.clients.count();
+            self.chrome_cache.clients != self.renderClientCount();
+
+        // Hide the host cursor before emitting any row bytes. Serialization
+        // uses CUP + text writes per row; on a slow link (SSH) the terminal
+        // applies those bytes as they arrive, so a visible cursor would be
+        // dragged across every row of the frame. The frame's final cursor CUP
+        // below restores the right visibility state.
+        try output.write("\x1b[?25l");
+        self.cursor_shown = false;
 
         // Wrap the whole frame in synchronized output (DECSET 2026) so terminals
         // that support it present the pane content and the chrome (tab/status
@@ -9138,6 +9328,16 @@ pub const ScreenThread = struct {
         var rects: [MAX_PANES_PER_TAB]TiledPaneGrid.PaneRect = undefined;
         const rect_count = tab.tiled_grid.collectPaneRects(&rects);
 
+        // Pane row cache is only valid for the exact layout it was painted
+        // for. Geometry/client/tab/fullscreen/floating changes invalidate it;
+        // content changes are caught by comparing the serialized row bytes.
+        const frame_fingerprint = self.paneRowLayoutFingerprint(tab, rects[0..rect_count]);
+        if (frame_was_cleared or !self.pane_row_cache_valid or self.pane_row_cache_fingerprint != frame_fingerprint) {
+            self.clearPaneRowCacheEntries();
+            self.pane_row_cache_fingerprint = frame_fingerprint;
+            self.pane_row_cache_valid = true;
+        }
+
         // Track whether active pane has a frame for cursor positioning
         var active_has_frame = false;
 
@@ -9145,6 +9345,7 @@ pub const ScreenThread = struct {
             // Fullscreen: render only the fullscreen pane at full terminal size
             for (rects[0..rect_count]) |rect| {
                 if (rect.pane.id() == fs_id) {
+                    const pane_id = rect.pane.id();
                     const has_frame = tab.tiled_grid.framesVisible() and !rect.borderless;
                     const fx: usize = if (has_frame) 1 else 0;
                     const fy: usize = if (has_frame) 1 else 0;
@@ -9167,12 +9368,12 @@ pub const ScreenThread = struct {
                                     // remaining rows so old content (status bar
                                     // text, previous frame content) doesn't
                                     // persist as ghost artifacts in the pane.
-                                    try output.writeBlankRow(display_row + pane_y_offset + fy, fx, avail_cols);
+                                    try self.writeCachedRow(output, rowCacheKey(pane_id, display_row), null, display_row + pane_y_offset + fy, fx, avail_cols);
                                     continue;
                                 }
                                 const grid_row = if (idx < above.items.len) &above.items[idx] else &vp.items[idx - above.items.len];
                                 if (grid_row.isBlank(avail_cols)) {
-                                    try output.writeBlankRow(display_row + pane_y_offset + fy, fx, avail_cols);
+                                    try self.writeCachedRow(output, rowCacheKey(pane_id, display_row), null, display_row + pane_y_offset + fy, fx, avail_cols);
                                     continue;
                                 }
                                 const disp_cols = @min(grid_row.chars.items.len, avail_cols);
@@ -9198,19 +9399,19 @@ pub const ScreenThread = struct {
                                                 ch.styles.reverse = AnsiCode{ .on = {} };
                                             }
                                         }
-                                        try output.writeRow(modified, display_row + pane_y_offset + fy, fx, avail_cols);
+                                        try self.writeCachedRow(output, rowCacheKey(pane_id, display_row), modified, display_row + pane_y_offset + fy, fx, avail_cols);
                                         self.allocator.free(modified);
                                         continue;
                                     }
                                 }
                                 if (try self.highlightSearchRow(chars_slice, tp, idx)) |h_chars| {
-                                    try output.writeRow(h_chars, display_row + pane_y_offset + fy, fx, avail_cols);
+                                    try self.writeCachedRow(output, rowCacheKey(pane_id, display_row), h_chars, display_row + pane_y_offset + fy, fx, avail_cols);
                                     self.allocator.free(h_chars);
                                 } else if (try linkStyledRow(self.allocator, tp, idx, chars_slice, hovered_link)) |l_chars| {
-                                    try output.writeRow(l_chars, display_row + pane_y_offset + fy, fx, avail_cols);
+                                    try self.writeCachedRow(output, rowCacheKey(pane_id, display_row), l_chars, display_row + pane_y_offset + fy, fx, avail_cols);
                                     self.allocator.free(l_chars);
                                 } else {
-                                    try output.writeRow(chars_slice, display_row + pane_y_offset + fy, fx, avail_cols);
+                                    try self.writeCachedRow(output, rowCacheKey(pane_id, display_row), chars_slice, display_row + pane_y_offset + fy, fx, avail_cols);
                                 }
                             }
                         },
@@ -9226,7 +9427,7 @@ pub const ScreenThread = struct {
                                         chars[j] = .{ .character = @intCast(cache[i + j]), .width = 1 };
                                     }
                                     if (n > 0) {
-                                        try output.writeRow(chars[0..n], row_off + pane_y_offset + fy, fx, avail_cols);
+                                        try self.writeCachedRow(output, rowCacheKey(pane_id, row_off), chars[0..n], row_off + pane_y_offset + fy, fx, avail_cols);
                                     }
                                     i += n;
                                 }
@@ -9243,7 +9444,6 @@ pub const ScreenThread = struct {
                     if (has_frame) {
                         var suffix_alloc: ?[]const u8 = null;
                         defer if (suffix_alloc) |s| self.allocator.free(s);
-                        const pane_id = rect.pane.id();
                         var indicator_buf: [64]u8 = undefined;
                         var titles_buf: [tiled_panes_mod.MAX_PANES_PER_TAB][]const u8 = undefined;
                         const stack_bar = stackedTitleBar(tab, pane_id, &indicator_buf, &titles_buf);
@@ -9278,6 +9478,7 @@ pub const ScreenThread = struct {
                 // all sharing the same rect. Only the visible one may be drawn,
                 // otherwise the hidden panes overdraw it (title and content).
                 if (!tab.tiled_grid.isVisiblePane(rect.pane.id())) continue;
+                const pane_id = rect.pane.id();
                 const has_frame = tab.tiled_grid.framesVisible() and !rect.borderless;
                 const fx: usize = if (has_frame) 1 else 0;
                 const fy: usize = if (has_frame) 1 else 0;
@@ -9302,12 +9503,12 @@ pub const ScreenThread = struct {
                         while (display_row < avail_rows) : (display_row += 1) {
                             const idx = start_at + display_row;
                             if (idx >= total_rows) {
-                                try output.writeBlankRow(rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
+                                try self.writeCachedRow(output, rowCacheKey(pane_id, display_row), null, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                                 continue;
                             }
                             const grid_row = if (idx < above.items.len) &above.items[idx] else &vp.items[idx - above.items.len];
                             if (grid_row.isBlank(avail_cols)) {
-                                try output.writeBlankRow(rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
+                                try self.writeCachedRow(output, rowCacheKey(pane_id, display_row), null, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                                 continue;
                             }
                             const disp_cols = @min(grid_row.chars.items.len, avail_cols);
@@ -9333,19 +9534,19 @@ pub const ScreenThread = struct {
                                             ch.styles.reverse = AnsiCode{ .on = {} };
                                         }
                                     }
-                                    try output.writeRow(modified, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
+                                    try self.writeCachedRow(output, rowCacheKey(pane_id, display_row), modified, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                                     self.allocator.free(modified);
                                     continue;
                                 }
                             }
                             if (try self.highlightSearchRow(chars_slice, tp, idx)) |h_chars| {
-                                try output.writeRow(h_chars, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
+                                try self.writeCachedRow(output, rowCacheKey(pane_id, display_row), h_chars, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                                 self.allocator.free(h_chars);
                             } else if (try linkStyledRow(self.allocator, tp, idx, chars_slice, hovered_link)) |l_chars| {
-                                try output.writeRow(l_chars, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
+                                try self.writeCachedRow(output, rowCacheKey(pane_id, display_row), l_chars, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                                 self.allocator.free(l_chars);
                             } else {
-                                try output.writeRow(chars_slice, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
+                                try self.writeCachedRow(output, rowCacheKey(pane_id, display_row), chars_slice, rect.y + display_row + pane_y_offset + fy, rect.x + fx, avail_cols);
                             }
                         }
                     },
@@ -9361,7 +9562,7 @@ pub const ScreenThread = struct {
                                     chars[j] = .{ .character = @intCast(cache[i + j]), .width = 1 };
                                 }
                                 if (n > 0) {
-                                    try output.writeRow(chars[0..n], rect.y + row_off + pane_y_offset + fy, rect.x + fx, avail_cols);
+                                    try self.writeCachedRow(output, rowCacheKey(pane_id, row_off), chars[0..n], rect.y + row_off + pane_y_offset + fy, rect.x + fx, avail_cols);
                                 }
                                 i += n;
                             }
@@ -9377,7 +9578,6 @@ pub const ScreenThread = struct {
                 if (has_frame) {
                     var suffix_alloc: ?[]const u8 = null;
                     defer if (suffix_alloc) |s| self.allocator.free(s);
-                    const pane_id = rect.pane.id();
                     var indicator_buf: [64]u8 = undefined;
                     var titles_buf: [tiled_panes_mod.MAX_PANES_PER_TAB][]const u8 = undefined;
                     const stack_bar = stackedTitleBar(tab, pane_id, &indicator_buf, &titles_buf);
@@ -9515,7 +9715,9 @@ pub const ScreenThread = struct {
                                 chars = l;
                             }
                         }
+                        const row_start = output.buffer.items.len;
                         try appendFloatingContentRow(&output.buffer, output.allocator, chars, y, content_x, clear_cols);
+                        try self.finishCachedRow(output, row_start, rowCacheKey(pane.id, display_row));
                     }
                 }
 
@@ -9808,8 +10010,7 @@ pub const ScreenThread = struct {
                     var cup_buf: [16]u8 = undefined;
                     const cup_seq = std.fmt.bufPrint(&cup_buf, "\x1b[{d};{d}H", .{ rows, col + 1 }) catch "";
                     if (cup_seq.len > 0) try output.write(cup_seq);
-                    if (!self.cursor_shown) try output.write("\x1b[?25h\x1b[?12h");
-                    self.cursor_shown = true;
+                    try self.writeShowCursor(output);
                 } else {
                     try output.write("\x1b[?25l");
                     self.cursor_shown = false;
@@ -9835,12 +10036,10 @@ pub const ScreenThread = struct {
                     try output.write("\x1b[?25l");
                     self.cursor_shown = false;
                 } else {
-                    // Only (re)enable visibility/blink when the cursor was
-                    // hidden: re-sending `?25h`/`?12h` every frame resets the
-                    // terminal's blink phase and makes the cursor flicker on
-                    // frequent repaints. CUP above still repositions it.
-                    if (!self.cursor_shown) try output.write("\x1b[?25h\x1b[?12h");
-                    self.cursor_shown = true;
+                    // Frames hide the cursor at the start, so always re-show
+                    // it here. `writeShowCursor` only sends `?12h` once to
+                    // avoid resetting the blink phase on every repaint.
+                    try self.writeShowCursor(output);
                 }
             }
         }
@@ -9872,7 +10071,7 @@ pub const ScreenThread = struct {
         // at which geometry), so the next frame can skip identical chrome.
         self.chrome_cache.cols = cols;
         self.chrome_cache.rows = rows;
-        self.chrome_cache.clients = self.clients.count();
+        self.chrome_cache.clients = self.renderClientCount();
         self.chrome_cache.valid = true;
         self.last_frame_cols = cols;
         self.last_frame_rows = rows;
@@ -12208,7 +12407,7 @@ test "zeg server screen 窗格滚动时不重画未变化的装饰栏" {
         // The pane itself is still repainted, in one synchronized block, with
         // the host cursor docked on the pane.
         try std.testing.expect(std.mem.indexOf(u8, content, "thinking about") != null);
-        try std.testing.expect(std.mem.startsWith(u8, content, "\x1b[?2026h"));
+        try std.testing.expect(std.mem.startsWith(u8, content, "\x1b[?25l\x1b[?2026h"));
         try std.testing.expect(std.mem.endsWith(u8, content, "\x1b[?2026l"));
     }
 
@@ -12400,4 +12599,112 @@ test "zeg server screen 分屏时左窗格不擦到行尾" {
     try std.testing.expectEqual(@as(usize, 0), inside_erase);
     // Only the chrome rows still clear their whole line (they own it).
     try std.testing.expect(edge_erase > 0);
+}
+
+
+test "zeg server screen 帧内隐藏宿主光标避免慢链路拖动" {
+    const tbus = @import("thread_bus.zig");
+    const ServerInstruction = tbus.ServerInstruction;
+    var screen_ch = tbus.Channel(ScreenInstruction).init(std.testing.allocator);
+    defer screen_ch.deinit();
+    var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
+    defer server_ch.deinit();
+    const senders = tbus.ThreadSenders{
+        .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
+    };
+    var st = ScreenThread.init(std.testing.allocator, Bus(ScreenInstruction).init(&screen_ch, senders), "cursor-frame");
+    defer st.deinit();
+
+    try st.tab_manager.newTabWithPane(80, 22, "");
+    const tab = st.tab_manager.activeTab().?;
+    tab.getPane(tab.active_pane_id.?).?.processBytes("hello\r\n");
+
+    const frame = try renderFresh(&st, &server_ch);
+    defer std.testing.allocator.free(frame);
+    // Hide before any row CUP/text so a slow link cannot drag a visible cursor
+    // through the frame; restore only after the final CUP.
+    try std.testing.expect(std.mem.startsWith(u8, frame, "\x1b[?25l\x1b[?2026h"));
+    const show_pos = std.mem.indexOf(u8, frame, "\x1b[?25h") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\x1b[?25h\x1b[?12h\x1b[?2026l", frame[show_pos..]);
+
+    // The next frame hides/shows again but must not re-send ?12h (which would
+    // reset the terminal's blink phase on every repaint).
+    const frame2 = try renderFresh(&st, &server_ch);
+    defer std.testing.allocator.free(frame2);
+    try std.testing.expect(std.mem.startsWith(u8, frame2, "\x1b[?25l\x1b[?2026h"));
+    try std.testing.expect(std.mem.indexOf(u8, frame2, "\x1b[?12h") == null);
+    const show2 = std.mem.indexOf(u8, frame2, "\x1b[?25h") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\x1b[?25h\x1b[?2026l", frame2[show2..]);
+
+    // App-hidden cursor: frame stays hidden at both ends (never ?25h).
+    tab.getPane(tab.active_pane_id.?).?.processBytes("\x1b[?25l");
+    const hidden = try renderFresh(&st, &server_ch);
+    defer std.testing.allocator.free(hidden);
+    try std.testing.expect(std.mem.startsWith(u8, hidden, "\x1b[?25l\x1b[?2026h"));
+    try std.testing.expect(std.mem.indexOf(u8, hidden, "\x1b[?25h") == null);
+    try std.testing.expect(std.mem.endsWith(u8, hidden, "\x1b[?25l\x1b[?2026l"));
+}
+
+test "zeg server screen 未变化的窗格内容行不重画" {
+    const tbus = @import("thread_bus.zig");
+    const ServerInstruction = tbus.ServerInstruction;
+    var screen_ch = tbus.Channel(ScreenInstruction).init(std.testing.allocator);
+    defer screen_ch.deinit();
+    var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
+    defer server_ch.deinit();
+    const senders = tbus.ThreadSenders{
+        .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
+    };
+    var st = ScreenThread.init(std.testing.allocator, Bus(ScreenInstruction).init(&screen_ch, senders), "pane-row-cache");
+    defer st.deinit();
+    st.cols = 80;
+    st.rows = 24;
+    try st.tab_manager.newTabWithPane(80, 24 - CHROME_HEIGHT, "");
+    const tab = st.tab_manager.activeTab().?;
+    const left_id = tab.getActivePane().?.id;
+    const right_id = st.tab_manager.allocatePaneId();
+    const right = try std.testing.allocator.create(TerminalPane);
+    right.* = try TerminalPane.init(std.testing.allocator, right_id, 40, 24 - CHROME_HEIGHT);
+    try tab.newPane(right, .right);
+    tab.resize(80, 24 - CHROME_HEIGHT);
+    tab.getPane(left_id).?.processBytes("LEFT_ALPHA\r\n");
+    tab.getPane(right_id).?.processBytes("RIGHT_STABLE\r\n");
+
+    const frame1 = try renderFresh(&st, &server_ch);
+    defer std.testing.allocator.free(frame1);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "LEFT_ALPHA") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "RIGHT_STABLE") != null);
+
+    // Only the left pane changes: its rows are emitted, the unchanged right
+    // pane content row is skipped (its border/title still repaints).
+    tab.getPane(left_id).?.processBytes("LEFT_BETA\r\n");
+    const frame2 = try renderFresh(&st, &server_ch);
+    defer std.testing.allocator.free(frame2);
+    try std.testing.expect(std.mem.indexOf(u8, frame2, "LEFT_BETA") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame2, "RIGHT_STABLE") == null);
+
+    // A client joining has a blank screen: cache must be dropped so every row
+    // is painted for it even though geometry did not change.
+    _ = st.getOrCreateClient(7);
+    const frame3 = try renderFresh(&st, &server_ch);
+    defer std.testing.allocator.free(frame3);
+    try std.testing.expect(std.mem.indexOf(u8, frame3, "LEFT_BETA") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame3, "RIGHT_STABLE") != null);
+
+    // Same-size resize/re-assert (client dropped frames) invalidates too.
+    st.invalidateFrameCaches();
+    const frame4 = try renderFresh(&st, &server_ch);
+    defer std.testing.allocator.free(frame4);
+    try std.testing.expect(std.mem.indexOf(u8, frame4, "RIGHT_STABLE") != null);
+
+    // Fullscreen entry/exit changes the layout fingerprint: leaving fullscreen
+    // must repaint the normal layout instead of serving stale cached rows.
+    tab.toggleFullscreen(80, 24 - CHROME_HEIGHT);
+    const fs_frame = try renderFresh(&st, &server_ch);
+    defer std.testing.allocator.free(fs_frame);
+    tab.toggleFullscreen(80, 24 - CHROME_HEIGHT);
+    const back = try renderFresh(&st, &server_ch);
+    defer std.testing.allocator.free(back);
+    try std.testing.expect(std.mem.indexOf(u8, back, "LEFT_BETA") != null);
+    try std.testing.expect(std.mem.indexOf(u8, back, "RIGHT_STABLE") != null);
 }

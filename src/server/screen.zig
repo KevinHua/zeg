@@ -3343,13 +3343,13 @@ pub const ScreenThread = struct {
                         if (is_last_in_tab) {
                             self.tab_manager.removeTabByPaneId(pid);
                             if (self.tab_manager.activeTab()) |active_tab| {
-                                active_tab.resize(self.cols, self.rows);
+                                self.resizeTabAndNotify(active_tab);
                             }
                         } else {
                             if (tab.active_pane_id == pid) {
                                 tab.active_pane_id = tab.tiled_grid.focused_pane_id;
                             }
-                            tab.resize(self.cols, self.rows);
+                            self.refreshTiledAfterPaneClose(tab);
                         }
                     }
                 }
@@ -4111,6 +4111,7 @@ pub const ScreenThread = struct {
                 if (self.tab_manager.activeTab()) |tab| {
                     tab.exitFullscreen();
                     tab.toggleEmbedOrFloating();
+                    self.resizeTabAndNotify(tab);
                 }
                 self.suppress_floating_hide = true;
                 self.renderToBus() catch {};
@@ -5510,6 +5511,7 @@ pub const ScreenThread = struct {
                 {
                     if (self.tab_manager.activeTab()) |tab| self.closeTabPanes(tab);
                     self.tab_manager.closeActiveTab();
+                    self.resizeActiveTabIfNeeded();
                 }
             },
             .rename_tab_with_id => |p| {
@@ -5519,9 +5521,7 @@ pub const ScreenThread = struct {
             .break_panes_to_tab_with_id => |p| {
                 defer self.allocator.free(p.pane_ids);
                 if (self.tabLimitReached()) return;
-                _ = self.tab_manager.breakFocusedPaneToNewTab();
-                const pane_rows = if (self.rows > CHROME_HEIGHT) self.rows - CHROME_HEIGHT else 1;
-                if (self.tab_manager.activeTab()) |tab| tab.resize(self.cols, pane_rows);
+                if (self.tab_manager.breakFocusedPaneToNewTab() != null) self.resizeAllTabsAndNotify();
             },
 
             // Terminal-level settings
@@ -5882,6 +5882,7 @@ pub const ScreenThread = struct {
                         tab.active_pane_id = tab.tiled_grid.focused_pane_id;
                     }
                     _ = self.bus.senders.sendToPty(.{ .close_pane = .{ .pane_id = pid } }) catch {};
+                    self.refreshTiledAfterPaneClose(tab);
                 }
             },
             .unsuppress_pane => |p| {
@@ -5941,8 +5942,7 @@ pub const ScreenThread = struct {
             .break_pane => {
                 if (self.tabLimitReached()) return;
                 if (self.tab_manager.breakFocusedPaneToNewTab()) |_| {
-                    const pane_rows = if (self.rows > CHROME_HEIGHT) self.rows - CHROME_HEIGHT else 1;
-                    if (self.tab_manager.activeTab()) |tb| tb.resize(self.cols, pane_rows);
+                    self.resizeAllTabsAndNotify();
                 } else {
                     // Only one pane in tab — flash title inverse 3 times
                     var count: u8 = 6;
@@ -5956,15 +5956,11 @@ pub const ScreenThread = struct {
             },
             .break_pane_right => {
                 if (self.tabLimitReached()) return;
-                _ = self.tab_manager.breakFocusedPaneToNewTab();
-                const pane_rows = if (self.rows > CHROME_HEIGHT) self.rows - CHROME_HEIGHT else 1;
-                if (self.tab_manager.activeTab()) |tab| tab.resize(self.cols, pane_rows);
+                if (self.tab_manager.breakFocusedPaneToNewTab() != null) self.resizeAllTabsAndNotify();
             },
             .break_pane_left => {
                 if (self.tabLimitReached()) return;
-                _ = self.tab_manager.breakFocusedPaneToNewTab();
-                const pane_rows = if (self.rows > CHROME_HEIGHT) self.rows - CHROME_HEIGHT else 1;
-                if (self.tab_manager.activeTab()) |tab| tab.resize(self.cols, pane_rows);
+                if (self.tab_manager.breakFocusedPaneToNewTab() != null) self.resizeAllTabsAndNotify();
             },
 
             // Session management
@@ -6366,6 +6362,7 @@ pub const ScreenThread = struct {
                         tab.active_pane_id = tab.tiled_grid.focused_pane_id;
                     }
                     _ = self.bus.senders.sendToPty(.{ .close_pane = .{ .pane_id = pid } }) catch {};
+                    self.refreshTiledAfterPaneClose(tab);
                 }
             },
             .rename_session => |p| {
@@ -6585,6 +6582,7 @@ pub const ScreenThread = struct {
                     tab.tiled_grid.focused_pane_id = pid;
                     tab.active_pane_id = pid;
                     tab.toggleEmbedOrFloating();
+                    self.resizeTabAndNotify(tab);
                 }
             },
 
@@ -6594,6 +6592,7 @@ pub const ScreenThread = struct {
                     self.tab_manager.switchTab(p.tab_index);
                     if (self.tab_manager.activeTab()) |tab| self.closeTabPanes(tab);
                     self.tab_manager.closeActiveTab();
+                    self.resizeActiveTabIfNeeded();
                 }
             },
             .break_panes_to_new_tab => |p| {
@@ -6611,17 +6610,14 @@ pub const ScreenThread = struct {
                 } else {
                     _ = self.tab_manager.breakFocusedPaneToNewTab();
                 }
-                // Resize the new tab (breakFocusedPaneToNewTab doesn't call resizeAll)
-                const pane_rows = if (self.rows > CHROME_HEIGHT) self.rows - CHROME_HEIGHT else 1;
-                if (self.tab_manager.activeTab()) |tab| {
-                    tab.resize(self.cols, pane_rows);
-                }
+                // Both the source tab (pane removed) and the new tab changed layout.
+                self.resizeAllTabsAndNotify();
             },
             .break_panes_to_tab_with_index => |p| {
                 defer self.allocator.free(p.pane_ids);
                 // Move focused pane to the specified tab index
                 if (p.tab_index < self.tab_manager.tabCount()) {
-                    _ = self.tab_manager.breakFocusedPaneToNewTab();
+                    if (self.tab_manager.breakFocusedPaneToNewTab() != null) self.resizeAllTabsAndNotify();
                 }
             },
 
@@ -6722,6 +6718,7 @@ pub const ScreenThread = struct {
                         tab.tiled_grid.focused_pane_id = pid;
                         tab.active_pane_id = pid;
                         tab.toggleEmbedOrFloating();
+                        self.resizeTabAndNotify(tab);
                     }
                 }
             },
@@ -6733,6 +6730,7 @@ pub const ScreenThread = struct {
                         tab.tiled_grid.focused_pane_id = pid;
                         tab.active_pane_id = pid;
                         tab.toggleEmbedOrFloating();
+                        self.resizeTabAndNotify(tab);
                     }
                 }
             },
@@ -6814,6 +6812,7 @@ pub const ScreenThread = struct {
                         tab.active_pane_id = tab.tiled_grid.focused_pane_id;
                     }
                     _ = self.bus.senders.sendToPty(.{ .close_pane = .{ .pane_id = old_pid } }) catch {};
+                    self.refreshTiledAfterPaneClose(tab);
                 }
                 _ = p.suppress;
             },
@@ -7245,6 +7244,7 @@ pub const ScreenThread = struct {
                     tab.tiled_grid.focused_pane_id = pid;
                     tab.active_pane_id = pid;
                     tab.toggleEmbedOrFloating();
+                    self.resizeTabAndNotify(tab);
                 }
             },
             .close_focus_with_pane_id => |p| {
@@ -7727,6 +7727,29 @@ pub const ScreenThread = struct {
         tab.resize(self.cols, pane_rows);
         self.sendPtyResizeToAllPanes(tab);
         self.clear_screen_on_next_render = true;
+    }
+
+    /// Re-layout one tab and tell all of its panes (tiled and floating) their
+    /// new content size. Any operation that adds, removes, or moves panes
+    /// changes the size of the surviving panes; without this their PTY child
+    /// processes never receive SIGWINCH and keep drawing at the old size until
+    /// an unrelated terminal resize or new pane happens.
+    fn resizeTabAndNotify(self: *ScreenThread, tab: *Tab) void {
+        const pane_rows = if (self.rows > CHROME_HEIGHT) self.rows - CHROME_HEIGHT else 1;
+        tab.resize(self.cols, pane_rows);
+        self.sendPtyResizeToAllPanes(tab);
+        self.sendPtyResizeToFloatingPanes(tab);
+    }
+
+    /// Re-layout and notify every tab. Used after moving a pane between tabs
+    /// (break-pane), where both the source and destination layouts changed.
+    fn resizeAllTabsAndNotify(self: *ScreenThread) void {
+        const pane_rows = if (self.rows > CHROME_HEIGHT) self.rows - CHROME_HEIGHT else 1;
+        for (self.tab_manager.tabs.items) |*tab| {
+            tab.resize(self.cols, pane_rows);
+            self.sendPtyResizeToAllPanes(tab);
+            self.sendPtyResizeToFloatingPanes(tab);
+        }
     }
 
     /// Send PTY resize signals to all panes so shells know their new dimensions.
@@ -8224,6 +8247,8 @@ pub const ScreenThread = struct {
             if (tab.tiled_grid.cols != self.cols or tab.tiled_grid.rows != pane_rows) {
                 tab.resize(self.cols, pane_rows);
                 tab.resizeFloatingPanes(self.cols, self.rows);
+                self.sendPtyResizeToAllPanes(tab);
+                self.sendPtyResizeToFloatingPanes(tab);
             }
         }
     }
@@ -11452,6 +11477,58 @@ test "zeg server screen Ctrl+Alt+f 新浮动窗格每次偏移 2 格" {
     try std.testing.expectEqual(first.y + 4, tab.floating_grid.panes.items[2].y);
 }
 
+test "zeg server screen 相邻窗格进程退出后扩展的窗格收到 PTY resize" {
+    const tbus = @import("thread_bus.zig");
+    const ServerInstruction = tbus.ServerInstruction;
+    const PtyInstruction = tbus.PtyInstruction;
+    var screen_ch = tbus.Channel(ScreenInstruction).init(std.testing.allocator);
+    defer screen_ch.deinit();
+    var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
+    defer server_ch.deinit();
+    var pty_ch = tbus.Channel(PtyInstruction).init(std.testing.allocator);
+    defer pty_ch.deinit();
+    var shared = std.atomic.Value(u8).init(@backingInt(utils.data.InputMode.normal));
+    const senders = tbus.ThreadSenders{
+        .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
+        .to_pty = tbus.SenderWithContext(PtyInstruction).init(&pty_ch),
+        .shared_mode = &shared,
+    };
+    var st = ScreenThread.init(std.testing.allocator, Bus(ScreenInstruction).init(&screen_ch, senders), "pane-exit-resize");
+    defer st.deinit();
+    st.cols = 80;
+    st.rows = 24;
+    try st.tab_manager.newTabWithPane(80, 24 - CHROME_HEIGHT, "");
+    const tab = st.tab_manager.activeTab().?;
+    const first = tab.getActivePane().?.id;
+    const second = st.tab_manager.allocatePaneId();
+    const survivor = try std.testing.allocator.create(TerminalPane);
+    survivor.* = try TerminalPane.init(std.testing.allocator, second, 40, 24 - CHROME_HEIGHT);
+    try tab.newPane(survivor, .right);
+    tab.resize(80, 24 - CHROME_HEIGHT);
+
+    // The left pane's shell exits: the survivor expands to the full width.
+    try st.handle(.{ .pane_exit = .{ .pane_id = first, .exit_status = 0 } });
+
+    const frames = tab.tiled_grid.framesVisible();
+    const want_cols: u16 = if (frames) 78 else 80;
+    const want_rows: u16 = if (frames) 20 else 22;
+    var found = false;
+    pty_ch.close();
+    while (pty_ch.receive()) |msg| switch (msg) {
+        .resize_pane => |p| {
+            if (p.pane_id == second and p.cols == want_cols and p.rows == want_rows) found = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(found);
+    const pane = tab.getPane(second).?;
+    try std.testing.expectEqual(@as(usize, want_cols), pane.grid.cols);
+    try std.testing.expectEqual(@as(usize, want_rows), pane.grid.rows);
+
+    server_ch.close();
+    while (server_ch.receive()) |msg| tbus.freeServerInstruction(std.testing.allocator, msg);
+}
+
 test "zeg server screen 浮动窗格进程退出后焦点留在其余浮动窗格" {
     const tbus = @import("thread_bus.zig");
     var ch = tbus.Channel(ScreenInstruction).init(std.testing.allocator);
@@ -12600,7 +12677,6 @@ test "zeg server screen 分屏时左窗格不擦到行尾" {
     // Only the chrome rows still clear their whole line (they own it).
     try std.testing.expect(edge_erase > 0);
 }
-
 
 test "zeg server screen 帧内隐藏宿主光标避免慢链路拖动" {
     const tbus = @import("thread_bus.zig");

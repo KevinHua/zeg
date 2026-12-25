@@ -3,6 +3,7 @@
 const std = @import("std");
 const tile = @import("tile");
 const utils_plugin_api = @import("utils").plugin_api;
+const chrome = utils_plugin_api.chrome;
 
 extern fn get_plugin_ids() u32;
 extern fn switch_tab_to(tab_index: u32) void;
@@ -53,10 +54,7 @@ pub const State = struct {
                 self.mode_info = payload;
             },
             .tab_update => |payload| {
-                var active_tab_idx: usize = 0;
-                for (payload.tab_info, 0..) |tab, i| {
-                    if (tab.active) { active_tab_idx = i + 1; break; }
-                }
+                const active_tab_idx = chrome.activeTabIndex(payload.tab_info);
                 if (self.active_tab_idx != active_tab_idx or self.tabs.len != payload.tab_info.len)
                     should_render = true;
                 self.active_tab_idx = active_tab_idx;
@@ -80,22 +78,8 @@ pub const State = struct {
         // Clear line
         try output.write("\x1b[0G\x1b[0K");
 
-        // Render each tab — `│` separators between names, active tab text has inverse bg.
-        try output.write("\u{2502}");
-        for (self.tabs, 0..) |tab, i| {
-            const tab_idx = i + 1;
-            const is_active = tab_idx == self.active_tab_idx;
-
-            if (is_active) try output.write("\x1b[1;7m");
-            try output.write(tab.name);
-            if (is_active) try output.write("\x1b[0m");
-
-            if (tab.is_fullscreen_active) {
-                try output.write(" \x1b[33m\u{25A0}\x1b[0m");
-            }
-
-            try output.write("\u{2502}");
-        }
+        // Render each tab — shared strip renderer (one source for tab-bar/compact-bar).
+        try chrome.writeTabStrip(output, self.tabs, self.active_tab_idx);
 
         // Show swap layout indication
         if (!self.hide_swap_layout_indication) {

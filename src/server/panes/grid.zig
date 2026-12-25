@@ -83,9 +83,7 @@ fn isTrimmableCell(c: TerminalCharacter) bool {
     if (c.styles.background) |bg| {
         if (std.meta.activeTag(bg) != .reset) return false;
     }
-    if (c.styles.reverse) |rv| {
-        if (std.meta.activeTag(rv) == .on) return false;
-    }
+    if (c.styles.reverse) return false;
     return true;
 }
 
@@ -191,9 +189,7 @@ pub const Row = struct {
             if (c.styles.background) |bg| {
                 if (std.meta.activeTag(bg) != .reset) return false;
             }
-            if (c.styles.reverse) |rv| {
-                if (std.meta.activeTag(rv) == .on) return false;
-            }
+            if (c.styles.reverse) return false;
         }
         return true;
     }
@@ -405,9 +401,6 @@ pub const Grid = struct {
     scroll_region_top: usize = 0,
     scroll_region_bottom: usize,
 
-    /// Current hyperlink URI for OSC 8 hyperlinks.
-    current_hyperlink: []const u8 = "",
-
     /// Text received via OSC 52 (set-clipboard); drained by the screen thread
     /// and forwarded to the outer terminal. Owned by the grid.
     pending_clipboard_update: ?[]u8 = null,
@@ -498,7 +491,6 @@ pub const Grid = struct {
         self.tab_stops.deinit();
         self.title_stack.deinit(self.allocator);
         self.title_stack_len.deinit(self.allocator);
-        if (self.current_hyperlink.len > 0) self.allocator.free(self.current_hyperlink);
         if (self.pending_clipboard_update) |p| self.allocator.free(p);
         if (self.pending_download_request) |p| self.allocator.free(p);
         self.pending_responses.deinit(self.allocator);
@@ -2860,26 +2852,26 @@ pub const Grid = struct {
             const p = self.csi_params.params[i];
             switch (p) {
                 0 => self.cursor.styles.reset(),
-                1 => self.cursor.styles.bold = AnsiCode{ .on = {} },
-                2 => self.cursor.styles.dim = AnsiCode{ .on = {} },
-                3 => self.cursor.styles.italic = AnsiCode{ .on = {} },
-                4 => self.cursor.styles.underline = AnsiCode{ .on = {} },
-                5 => self.cursor.styles.slow_blink = AnsiCode{ .on = {} },
-                6 => self.cursor.styles.fast_blink = AnsiCode{ .on = {} },
-                7 => self.cursor.styles.reverse = AnsiCode{ .on = {} },
-                8 => self.cursor.styles.hidden = AnsiCode{ .on = {} },
-                9 => self.cursor.styles.strike = AnsiCode{ .on = {} },
+                1 => self.cursor.styles.bold = true,
+                2 => self.cursor.styles.dim = true,
+                3 => self.cursor.styles.italic = true,
+                4 => self.cursor.styles.underline = true,
+                5 => self.cursor.styles.slow_blink = true,
+                6 => self.cursor.styles.fast_blink = true,
+                7 => self.cursor.styles.reverse = true,
+                8 => self.cursor.styles.hidden = true,
+                9 => self.cursor.styles.strike = true,
                 21, 22 => {
-                    self.cursor.styles.bold = AnsiCode{ .reset = {} };
-                    self.cursor.styles.dim = AnsiCode{ .reset = {} };
+                    self.cursor.styles.bold = false;
+                    self.cursor.styles.dim = false;
                 },
-                23 => self.cursor.styles.italic = AnsiCode{ .reset = {} },
-                24 => self.cursor.styles.underline = AnsiCode{ .reset = {} },
-                25 => self.cursor.styles.slow_blink = AnsiCode{ .reset = {} },
-                26 => self.cursor.styles.fast_blink = AnsiCode{ .reset = {} },
-                27 => self.cursor.styles.reverse = AnsiCode{ .reset = {} },
-                28 => self.cursor.styles.hidden = AnsiCode{ .reset = {} },
-                29 => self.cursor.styles.strike = AnsiCode{ .reset = {} },
+                23 => self.cursor.styles.italic = false,
+                24 => self.cursor.styles.underline = false,
+                25 => self.cursor.styles.slow_blink = false,
+                26 => self.cursor.styles.fast_blink = false,
+                27 => self.cursor.styles.reverse = false,
+                28 => self.cursor.styles.hidden = false,
+                29 => self.cursor.styles.strike = false,
                 30...37 => {
                     // Standard foreground colors (0-7)
                     const named = @as(NamedColor, @enumFromInt(@as(u8, @intCast(p - 30))));
@@ -3048,15 +3040,11 @@ pub const Grid = struct {
                     if (pos + 1 < params.len) params[pos + 1 ..] else ""
                 else
                     "";
-                if (uri.len == 0) {
-                    // End hyperlink
-                    self.cursor.styles.link_anchor = .{ .end = {} };
-                } else {
-                    // Start hyperlink — store a copy of the URI
-                    if (self.current_hyperlink.len > 0) self.allocator.free(self.current_hyperlink);
-                    self.current_hyperlink = self.allocator.dupe(u8, uri) catch "";
-                    self.cursor.styles.link_anchor = .{ .start = self.current_hyperlink };
-                }
+                // OSC 8 hyperlink open/close. The URI is not stored per cell
+                // (it inflated every cell by 32 bytes and was never
+                // serialized); visible links are detected from row text by
+                // link_detector when needed.
+                _ = uri;
             },
             10, 11, 12 => {
                 // Colour query (`OSC 11;? ST`): answer with a neutral
@@ -3166,11 +3154,6 @@ pub const Grid = struct {
         // Reset scroll region to full viewport
         self.scroll_region_top = 0;
         self.scroll_region_bottom = self.rows - 1;
-        // Free hyperlink
-        if (self.current_hyperlink.len > 0) {
-            self.allocator.free(self.current_hyperlink);
-            self.current_hyperlink = "";
-        }
         // A soft reset drops any clipboard text not yet forwarded.
         if (self.pending_clipboard_update) |p| {
             self.allocator.free(p);
@@ -3554,19 +3537,19 @@ test "zeg server panes grid SGR 属性" {
 
     // Bold on
     grid.processString("\x1b[1m");
-    try std.testing.expect(grid.cursor.styles.bold.?.eql(AnsiCode{ .on = {} }));
+    try std.testing.expect(grid.cursor.styles.bold);
 
     // Write bold character
     grid.writeCharacter('B');
-    try std.testing.expect(grid.viewport.items[0].cell(0).styles.bold.?.eql(AnsiCode{ .on = {} }));
+    try std.testing.expect(grid.viewport.items[0].cell(0).styles.bold);
 
     // Reset
     grid.processString("\x1b[0m");
-    try std.testing.expect(grid.cursor.styles.bold == null);
+    try std.testing.expect(!grid.cursor.styles.bold);
 
     // Write normal character
     grid.writeCharacter('N');
-    try std.testing.expect(grid.viewport.items[0].cell(1).styles.bold == null);
+    try std.testing.expect(!grid.viewport.items[0].cell(1).styles.bold);
 }
 
 test "zeg server panes grid 颜色设置" {
@@ -4164,9 +4147,9 @@ test "zeg server panes grid isBlank 考虑背景色" {
 
     // Reverse video is drawable too: it is how TUIs draw their block cursor
     // on an otherwise blank input row.
-    row.chars.items[1].styles.reverse = AnsiCode{ .on = {} };
+    row.chars.items[1].styles.reverse = true;
     try std.testing.expect(!row.isBlank(4));
-    row.chars.items[1].styles.reverse = AnsiCode{ .reset = {} };
+    row.chars.items[1].styles.reverse = false;
     try std.testing.expect(row.isBlank(4));
 
     // Non-space content is never blank.

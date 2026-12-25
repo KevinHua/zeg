@@ -6,7 +6,7 @@ const std = @import("std");
 // Version and configuration
 // ---------------------------------------------------------------------------
 
-pub const VERSION: []const u8 = "0.2.0";
+pub const VERSION: []const u8 = "0.2.1";
 
 pub const DEFAULT_SCROLL_BUFFER_SIZE: usize = 10_000;
 

@@ -38,9 +38,6 @@ pub const prelude = @import("prelude.zig");
 pub const shim = @import("shim.zig");
 pub const EventSubscriber = event.EventType; // alias for clarity
 
-// UI components — Text, Table, NestedList, Ribbon for plugin rendering.
-pub const ui_components = @import("ui_components/mod.zig");
-
 // ---------------------------------------------------------------------------
 // Plugin protocol constants — must match host in plugins/mod.zig
 // ---------------------------------------------------------------------------

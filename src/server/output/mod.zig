@@ -69,15 +69,15 @@ fn writeSgrColor(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, prefix: 
 pub fn serializeStyles(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, styles: *const CharacterStyles) !void {
     try buf.appendSlice(allocator, "\x1b[0m");
 
-    if (styles.bold) |c| if (c == .on) try buf.appendSlice(allocator, "\x1b[1m");
-    if (styles.dim) |c| if (c == .on) try buf.appendSlice(allocator, "\x1b[2m");
-    if (styles.italic) |c| if (c == .on) try buf.appendSlice(allocator, "\x1b[3m");
-    if (styles.underline) |c| if (c == .on) try buf.appendSlice(allocator, "\x1b[4m");
-    if (styles.slow_blink) |c| if (c == .on) try buf.appendSlice(allocator, "\x1b[5m");
-    if (styles.fast_blink) |c| if (c == .on) try buf.appendSlice(allocator, "\x1b[6m");
-    if (styles.reverse) |c| if (c == .on) try buf.appendSlice(allocator, "\x1b[7m");
-    if (styles.hidden) |c| if (c == .on) try buf.appendSlice(allocator, "\x1b[8m");
-    if (styles.strike) |c| if (c == .on) try buf.appendSlice(allocator, "\x1b[9m");
+    if (styles.bold) try buf.appendSlice(allocator, "\x1b[1m");
+    if (styles.dim) try buf.appendSlice(allocator, "\x1b[2m");
+    if (styles.italic) try buf.appendSlice(allocator, "\x1b[3m");
+    if (styles.underline) try buf.appendSlice(allocator, "\x1b[4m");
+    if (styles.slow_blink) try buf.appendSlice(allocator, "\x1b[5m");
+    if (styles.fast_blink) try buf.appendSlice(allocator, "\x1b[6m");
+    if (styles.reverse) try buf.appendSlice(allocator, "\x1b[7m");
+    if (styles.hidden) try buf.appendSlice(allocator, "\x1b[8m");
+    if (styles.strike) try buf.appendSlice(allocator, "\x1b[9m");
 
     if (styles.foreground) |fg| try writeSgrColor(buf, allocator, 38, fg);
     if (styles.background) |bg| try writeSgrColor(buf, allocator, 48, bg);
@@ -311,7 +311,7 @@ test "zeg server output VTE style serialization" {
     defer buf.deinit(std.testing.allocator);
 
     var styles = CharacterStyles{};
-    styles.bold = AnsiCode{ .on = {} };
+    styles.bold = true;
     try serializeStyles(&buf, std.testing.allocator, &styles);
 
     try std.testing.expect(std.mem.indexOf(u8, buf.items, "1") != null);
@@ -319,7 +319,7 @@ test "zeg server output VTE style serialization" {
 
 test "zeg server output VTE colored row" {
     var styles = CharacterStyles{};
-    styles.bold = AnsiCode{ .on = {} };
+    styles.bold = true;
     styles.foreground = AnsiCode{ .named_color = .red };
 
     var chars = [_]TerminalCharacter{

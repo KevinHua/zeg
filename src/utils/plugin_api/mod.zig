@@ -14,6 +14,7 @@ pub const key = @import("key.zig");
 pub const plugin_ids = @import("plugin_ids.zig");
 pub const pipe_message = @import("pipe_message.zig");
 pub const message = @import("message.zig");
+pub const chrome = @import("chrome.zig");
 pub const pb = @import("pb/mod.zig");
 
 // Force test block inclusion from all imported modules (Zig 0.17 requirement)
@@ -30,6 +31,7 @@ comptime {
     _ = @import("plugin_ids.zig");
     _ = @import("pipe_message.zig");
     _ = @import("message.zig");
+    _ = @import("chrome.zig");
     _ = @import("pb/mod.zig");
     _ = @import("pb/codec.zig");
 }

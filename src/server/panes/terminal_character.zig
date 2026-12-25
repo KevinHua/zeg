@@ -71,53 +71,45 @@ pub const NamedColor = enum(u8) {
 // ---------------------------------------------------------------------------
 
 /// Styles applied to a terminal character cell.
+///
+/// Memory-sensitive: one of these lives in every grid cell (and every
+/// scrollback cell in a deep copy). Colors are the only payloads that need an
+/// `AnsiCode`; the nine SGR attributes are plain on/off booleans. Keeping them
+/// as `?AnsiCode` cost 5 bytes per attribute and inflated a cell to 104 bytes.
 pub const CharacterStyles = struct {
     foreground: ?AnsiCode = null,
     background: ?AnsiCode = null,
-    underline_color: ?AnsiCode = null,
-    strike: ?AnsiCode = null,
-    hidden: ?AnsiCode = null,
-    reverse: ?AnsiCode = null,
-    slow_blink: ?AnsiCode = null,
-    fast_blink: ?AnsiCode = null,
-    underline: ?AnsiCode = null,
-    bold: ?AnsiCode = null,
-    dim: ?AnsiCode = null,
-    italic: ?AnsiCode = null,
-    link_anchor: ?LinkAnchor = null,
-    styled_underlines_enabled: bool = false,
+    bold: bool = false,
+    dim: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    slow_blink: bool = false,
+    fast_blink: bool = false,
+    reverse: bool = false,
+    hidden: bool = false,
+    strike: bool = false,
 
     pub const Reset = CharacterStyles{
         .foreground = AnsiCode{ .reset = {} },
         .background = AnsiCode{ .reset = {} },
-        .underline_color = AnsiCode{ .reset = {} },
-        .strike = AnsiCode{ .reset = {} },
-        .hidden = AnsiCode{ .reset = {} },
-        .reverse = AnsiCode{ .reset = {} },
-        .slow_blink = AnsiCode{ .reset = {} },
-        .fast_blink = AnsiCode{ .reset = {} },
-        .underline = AnsiCode{ .reset = {} },
-        .bold = AnsiCode{ .reset = {} },
-        .dim = AnsiCode{ .reset = {} },
-        .italic = AnsiCode{ .reset = {} },
-        .link_anchor = LinkAnchor{ .end = {} },
-        .styled_underlines_enabled = false,
     };
 
     pub const Default = CharacterStyles{};
 
-    /// Merge another style into this one (non-null fields override).
+    /// Merge another style into this one. Colors override when set; attributes
+    /// are enabled when set on `other` (a default/zero `other` leaves them).
     pub fn merge(self: *CharacterStyles, other: CharacterStyles) void {
-        const info = @typeInfo(CharacterStyles).@"struct";
-        inline for (info.field_names) |field_name| {
-            const val = @field(other, field_name);
-            const T = @TypeOf(val);
-            if (T == bool) {
-                if (val) @field(self, field_name) = val;
-            } else if (@typeInfo(T) == .optional) {
-                if (val != null) @field(self, field_name) = val;
-            }
-        }
+        if (other.foreground != null) self.foreground = other.foreground;
+        if (other.background != null) self.background = other.background;
+        if (other.bold) self.bold = true;
+        if (other.dim) self.dim = true;
+        if (other.italic) self.italic = true;
+        if (other.underline) self.underline = true;
+        if (other.slow_blink) self.slow_blink = true;
+        if (other.fast_blink) self.fast_blink = true;
+        if (other.reverse) self.reverse = true;
+        if (other.hidden) self.hidden = true;
+        if (other.strike) self.strike = true;
     }
 
     /// Reset all styles to defaults.
@@ -126,30 +118,25 @@ pub const CharacterStyles = struct {
     }
 
     pub fn eql(self: CharacterStyles, other: CharacterStyles) bool {
-        const info = @typeInfo(CharacterStyles).@"struct";
-        inline for (info.field_names) |field_name| {
-            if (comptime std.mem.eql(u8, field_name, "styled_underlines_enabled")) {
-                if (@field(self, field_name) != @field(other, field_name)) return false;
-            } else if (comptime std.mem.eql(u8, field_name, "link_anchor")) {
-                const a: ?LinkAnchor = @field(self, field_name);
-                const b: ?LinkAnchor = @field(other, field_name);
-                if (!(a == null and b == null)) {
-                    if (a == null or b == null) return false;
-                    if (@as(std.meta.Tag(LinkAnchor), a.?) != @as(std.meta.Tag(LinkAnchor), b.?)) return false;
-                    switch (a.?) {
-                        .start => if (!std.mem.eql(u8, a.?.start, b.?.start)) return false,
-                        .end => {},
-                    }
-                }
-            } else {
-                const a: ?AnsiCode = @field(self, field_name);
-                const b: ?AnsiCode = @field(other, field_name);
-                if (!(a == null and b == null)) {
-                    if (a == null or b == null) return false;
-                    if (!a.?.eql(b.?)) return false;
-                }
-            }
-        }
+        if (self.foreground) |a| {
+            if (other.foreground) |b| {
+                if (!a.eql(b)) return false;
+            } else return false;
+        } else if (other.foreground != null) return false;
+        if (self.background) |a| {
+            if (other.background) |b| {
+                if (!a.eql(b)) return false;
+            } else return false;
+        } else if (other.background != null) return false;
+        if (self.bold != other.bold) return false;
+        if (self.dim != other.dim) return false;
+        if (self.italic != other.italic) return false;
+        if (self.underline != other.underline) return false;
+        if (self.slow_blink != other.slow_blink) return false;
+        if (self.fast_blink != other.fast_blink) return false;
+        if (self.reverse != other.reverse) return false;
+        if (self.hidden != other.hidden) return false;
+        if (self.strike != other.strike) return false;
         return true;
     }
 
@@ -164,16 +151,6 @@ pub const CharacterStyles = struct {
         _ = self;
         return "";
     }
-};
-
-// ---------------------------------------------------------------------------
-// LinkAnchor
-// ---------------------------------------------------------------------------
-
-/// A hyperlink anchor stored in a character cell.
-pub const LinkAnchor = union(enum) {
-    start: []const u8,
-    end,
 };
 
 // ---------------------------------------------------------------------------
@@ -218,6 +195,13 @@ pub const empty_terminal_character: TerminalCharacter = TerminalCharacter{
 // Tests
 // ===========================================================================
 
+test "zeg server panes terminal_character 单元大小预算" {
+    // A cell lives in every grid row and in deep-copied scrollback rows.
+    // Keep it compact: 104 B before the CharacterStyles compression.
+    try std.testing.expect(@sizeOf(TerminalCharacter) <= 48);
+    try std.testing.expect(@sizeOf(CharacterStyles) <= 24);
+}
+
 test "zeg server panes terminal_character AnsiCode eql" {
     const a = AnsiCode{ .on = {} };
     const b = AnsiCode{ .on = {} };
@@ -233,20 +217,19 @@ test "zeg server panes terminal_character AnsiCode eql" {
 
 test "zeg server panes terminal_character CharacterStyles merge" {
     var s1 = CharacterStyles.Default;
-    s1.merge(.{ .bold = AnsiCode{ .on = {} } });
-    const bold_on = AnsiCode{ .on = {} };
-    try std.testing.expect(s1.bold.?.eql(bold_on));
+    s1.merge(.{ .bold = true });
+    try std.testing.expect(s1.bold);
 
-    s1.merge(.{ .italic = AnsiCode{ .on = {} } });
-    try std.testing.expect(s1.italic.?.eql(bold_on));
-    try std.testing.expect(s1.bold.?.eql(bold_on));
+    s1.merge(.{ .italic = true });
+    try std.testing.expect(s1.italic);
+    try std.testing.expect(s1.bold);
 }
 
 test "zeg server panes terminal_character CharacterStyles reset" {
-    var s1 = CharacterStyles{ .bold = AnsiCode{ .on = {} }, .italic = AnsiCode{ .on = {} } };
+    var s1 = CharacterStyles{ .bold = true, .italic = true };
     s1.reset();
-    try std.testing.expect(s1.bold == null);
-    try std.testing.expect(s1.italic == null);
+    try std.testing.expect(!s1.bold);
+    try std.testing.expect(!s1.italic);
 }
 
 test "zeg server panes terminal_character TerminalCharacter EMPTY" {
@@ -257,8 +240,8 @@ test "zeg server panes terminal_character TerminalCharacter EMPTY" {
 }
 
 test "zeg server panes terminal_character TerminalCharacter stripStyles" {
-    var tc = TerminalCharacter{ .character = 'X', .styles = .{ .bold = AnsiCode{ .on = {} } } };
+    var tc = TerminalCharacter{ .character = 'X', .styles = .{ .bold = true } };
     const stripped = tc.stripStyles();
     try std.testing.expect(stripped.character == 'X');
-    try std.testing.expect(stripped.styles.bold == null);
+    try std.testing.expect(!stripped.styles.bold);
 }

@@ -291,7 +291,9 @@ bottom status bar switches to the SEARCH/SCROLL menu immediately and the scroll
 keys become available); or press `Ctrl+s` directly from
 NORMAL/PANE/TAB/SESSION/COPY; in TMUX mode press `[`; or from SCROLL/SEARCH
 press `s` to open the search prompt and then `Esc` to return here. Exit:
-`Ctrl+s`.
+`Ctrl+s`, or scroll down to the bottom — reaching the live output automatically
+returns to NORMAL. SEARCH is the exception: scrolling to the bottom there keeps
+SEARCH (and its match highlights) unchanged.
 
 Secondary menus close with the unified **`Enter` Back** item (SEARCH and SCROLL
 alike; it is the last menu item). Every menu item is clickable and acts like
@@ -308,7 +310,7 @@ still works), and `Ctrl s` is kept as an alias without its own item.
 | `s` | Open the search prompt |
 | `v` | Enter COPY mode |
 | `Enter` | Return to NORMAL (the menu's Back; `Esc` / `Ctrl+s` are equivalent) |
-| `Ctrl+c` | Scroll to bottom (not listed in the menu, but still works) |
+| `Ctrl+c` | Scroll to bottom, returning to NORMAL (not listed in the menu, but still works) |
 
 ## SEARCH (search mode)
 

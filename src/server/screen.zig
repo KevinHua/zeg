@@ -3077,9 +3077,12 @@ pub const ScreenThread = struct {
                     self.renderToBus() catch {};
                 }
             },
-            .scroll_down => {
+            .scroll_down => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
-                    if (tab.getActivePane()) |pane| pane.scrollDown(1);
+                    if (tab.getActivePane()) |pane| {
+                        pane.scrollDown(1);
+                        _ = self.maybeLeaveScrollModeAtBottom(pane, p.client_id);
+                    }
                     self.renderToBus() catch {};
                 }
             },
@@ -3093,7 +3096,10 @@ pub const ScreenThread = struct {
             .scroll_down_at => |s| {
                 const count: usize = if (s.position.line > 0) @intCast(s.position.line) else 1;
                 if (self.tab_manager.activeTab()) |tab| {
-                    if (tab.getActivePane()) |pane| pane.scrollDown(count);
+                    if (tab.getActivePane()) |pane| {
+                        pane.scrollDown(count);
+                        _ = self.maybeLeaveScrollModeAtBottom(pane, s.client_id);
+                    }
                     self.renderToBus() catch {};
                 }
             },
@@ -3103,9 +3109,12 @@ pub const ScreenThread = struct {
                     self.renderToBus() catch {};
                 }
             },
-            .scroll_to_bottom => {
+            .scroll_to_bottom => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
-                    if (tab.getActivePane()) |pane| pane.scrollToBottom();
+                    if (tab.getActivePane()) |pane| {
+                        pane.scrollToBottom();
+                        _ = self.maybeLeaveScrollModeAtBottom(pane, p.client_id);
+                    }
                     self.renderToBus() catch {};
                 }
             },
@@ -3115,9 +3124,12 @@ pub const ScreenThread = struct {
                     self.renderToBus() catch {};
                 }
             },
-            .page_scroll_down => {
+            .page_scroll_down => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
-                    if (tab.getActivePane()) |pane| pane.scrollDown(10);
+                    if (tab.getActivePane()) |pane| {
+                        pane.scrollDown(10);
+                        _ = self.maybeLeaveScrollModeAtBottom(pane, p.client_id);
+                    }
                     self.renderToBus() catch {};
                 }
             },
@@ -3127,9 +3139,12 @@ pub const ScreenThread = struct {
                     self.renderToBus() catch {};
                 }
             },
-            .half_page_scroll_down => {
+            .half_page_scroll_down => |p| {
                 if (self.tab_manager.activeTab()) |tab| {
-                    if (tab.getActivePane()) |pane| pane.scrollDown(self.rows / 2);
+                    if (tab.getActivePane()) |pane| {
+                        pane.scrollDown(self.rows / 2);
+                        _ = self.maybeLeaveScrollModeAtBottom(pane, p.client_id);
+                    }
                     self.renderToBus() catch {};
                 }
             },
@@ -5156,7 +5171,8 @@ pub const ScreenThread = struct {
                                     const before = tp.scroll_offset;
                                     if (m.wheel_up) tp.scrollUp(3);
                                     if (m.wheel_down) tp.scrollDown(3);
-                                    if (entered or tp.scroll_offset != before) self.renderToBus() catch {};
+                                    const left_scroll = if (m.wheel_down) self.maybeLeaveScrollModeAtBottom(tp, m.client_id) else false;
+                                    if (entered or left_scroll or tp.scroll_offset != before) self.renderToBus() catch {};
                                     return;
                                 }
 
@@ -5324,7 +5340,8 @@ pub const ScreenThread = struct {
                                     const before = tp.scroll_offset;
                                     if (m.wheel_up) tp.scrollUp(4);
                                     if (m.wheel_down) tp.scrollDown(4);
-                                    if (entered or tp.scroll_offset != before) self.renderToBus() catch {};
+                                    const left_scroll = if (m.wheel_down) self.maybeLeaveScrollModeAtBottom(tp, m.client_id) else false;
+                                    if (entered or left_scroll or tp.scroll_offset != before) self.renderToBus() catch {};
                                 }
                             }
                             return;
@@ -8365,6 +8382,22 @@ pub const ScreenThread = struct {
         return true;
     }
 
+    /// Scrolling back to the live output ends SCROLL automatically: there is
+    /// nothing left to browse, so return to NORMAL (and publish it to the
+    /// route/clients like any other screen-initiated mode switch).
+    ///
+    /// SEARCH deliberately stays unchanged: its match highlights/title belong
+    /// to the search session until the user exits it explicitly.
+    fn maybeLeaveScrollModeAtBottom(
+        self: *ScreenThread,
+        pane: *TerminalPane,
+        client_id: ClientId,
+    ) bool {
+        if (self.mode != .scroll or pane.scroll_offset != 0) return false;
+        self.setModeFromScreen(.normal, client_id);
+        return true;
+    }
+
     /// If the active tab's dimensions don't match the current terminal
     /// dimensions, resize it. Catches edge cases where terminal_resize
     /// didn't reach all tabs (e.g. race on connect, tab created after last resize).
@@ -11046,6 +11079,84 @@ test "zeg server screen 滚轮上滚进入 SCROLL 模式" {
     st.mode = .pane;
     try st.handle(.{ .mouse_event = .{ .client_id = 0, .event_kind = "press", .x = rect.x + 2, .y = rect.y + 3, .wheel_up = true } });
     try std.testing.expectEqual(utils.data.InputMode.pane, st.mode);
+
+    server_ch.close();
+    while (server_ch.receive()) |msg| tbus.freeServerInstruction(std.testing.allocator, msg);
+}
+
+test "zeg server screen SCROLL 滚动到底自动回 NORMAL 而 SEARCH 保持不变" {
+    const tbus = @import("thread_bus.zig");
+    const ServerInstruction = tbus.ServerInstruction;
+    var screen_ch = tbus.Channel(ScreenInstruction).init(std.testing.allocator);
+    defer screen_ch.deinit();
+    var server_ch = tbus.Channel(ServerInstruction).init(std.testing.allocator);
+    defer server_ch.deinit();
+    var shared = std.atomic.Value(u8).init(@backingInt(utils.data.InputMode.normal));
+    const senders = tbus.ThreadSenders{
+        .to_server = tbus.SenderWithContext(ServerInstruction).init(&server_ch),
+        .shared_mode = &shared,
+    };
+    var st = ScreenThread.init(std.testing.allocator, Bus(ScreenInstruction).init(&screen_ch, senders), "scroll-bottom");
+    defer st.deinit();
+    try st.tab_manager.newTabWithPane(80, 24, "");
+    const tab = st.tab_manager.activeTab().?;
+    tab.resize(80, 24);
+    const pane = tab.getActivePane().?;
+    var i: usize = 0;
+    while (i < 60) : (i += 1) pane.processBytes("line\r\n");
+
+    // Keyboard line scroll: one line above the bottom + one line down lands
+    // in NORMAL, and the shared mode the route thread reads follows.
+    st.mode = .scroll;
+    shared.store(@backingInt(utils.data.InputMode.scroll), .monotonic);
+    pane.scrollUp(1);
+    try st.handle(.{ .scroll_down = .{ .client_id = 0 } });
+    try std.testing.expectEqual(@as(usize, 0), pane.scroll_offset);
+    try std.testing.expectEqual(utils.data.InputMode.normal, st.mode);
+    try std.testing.expectEqual(@as(u8, @backingInt(utils.data.InputMode.normal)), shared.load(.monotonic));
+
+    // Page / half-page / scroll-to-bottom all leave SCROLL on reaching the tail.
+    st.mode = .scroll;
+    pane.scrollUp(5);
+    try st.handle(.{ .page_scroll_down = .{ .client_id = 0 } });
+    try std.testing.expectEqual(utils.data.InputMode.normal, st.mode);
+
+    st.mode = .scroll;
+    pane.scrollUp(5);
+    try st.handle(.{ .half_page_scroll_down = .{ .client_id = 0 } });
+    try std.testing.expectEqual(utils.data.InputMode.normal, st.mode);
+
+    st.mode = .scroll;
+    pane.scrollUp(20);
+    try st.handle(.{ .scroll_to_bottom = .{ .client_id = 0 } });
+    try std.testing.expectEqual(@as(usize, 0), pane.scroll_offset);
+    try std.testing.expectEqual(utils.data.InputMode.normal, st.mode);
+
+    // Wheel down in SCROLL also returns to NORMAL at the bottom.
+    var rects: [MAX_PANES_PER_TAB]TiledPaneGrid.PaneRect = undefined;
+    const count = tab.tiled_grid.collectPaneRects(&rects);
+    try std.testing.expect(count > 0);
+    const rect = rects[0];
+    st.mode = .scroll;
+    shared.store(@backingInt(utils.data.InputMode.scroll), .monotonic);
+    pane.scrollUp(2);
+    try st.handle(.{ .mouse_event = .{ .client_id = 0, .event_kind = "press", .x = rect.x + 2, .y = rect.y + 3, .wheel_down = true } });
+    try std.testing.expectEqual(@as(usize, 0), pane.scroll_offset);
+    try std.testing.expectEqual(utils.data.InputMode.normal, st.mode);
+
+    // SEARCH keeps its mode and highlights even when scrolled to the bottom.
+    st.mode = .search;
+    shared.store(@backingInt(utils.data.InputMode.search), .monotonic);
+    pane.scrollUp(1);
+    try st.handle(.{ .scroll_down = .{ .client_id = 0 } });
+    try std.testing.expectEqual(@as(usize, 0), pane.scroll_offset);
+    try std.testing.expectEqual(utils.data.InputMode.search, st.mode);
+    try std.testing.expectEqual(@as(u8, @backingInt(utils.data.InputMode.search)), shared.load(.monotonic));
+
+    pane.scrollUp(2);
+    try st.handle(.{ .mouse_event = .{ .client_id = 0, .event_kind = "press", .x = rect.x + 2, .y = rect.y + 3, .wheel_down = true } });
+    try std.testing.expectEqual(@as(usize, 0), pane.scroll_offset);
+    try std.testing.expectEqual(utils.data.InputMode.search, st.mode);
 
     server_ch.close();
     while (server_ch.receive()) |msg| tbus.freeServerInstruction(std.testing.allocator, msg);
